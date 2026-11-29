@@ -29,23 +29,13 @@ public record PegasusPayment(
     DateTimeOffset CheckedAt,
     decimal? ReceiveBtc = null,
     long DueSats = 0,
-    decimal? PayoutBtc = null,
-    decimal? MarketRate = null)
+    decimal? PayoutBtc = null)
 {
     /// <summary>
-    /// What the pending payment is recorded as: the order's BTC (or what was asked for), but never more than the XMR is
-    /// worth at the market price the order was checked against, less <see cref="PegasusSwapService.MarketMarginPercent"/>.
-    /// The exchange can pay less than its order says; a promise above the market never marks an invoice paid on its own.
-    /// Orders made before the market price was kept count as before.
+    /// What a pending payment recorded by 0.13.3 or earlier stands for: the order's BTC, or what was asked for. No new
+    /// pending payment is recorded (see <see cref="PegasusSwapService"/>); this only keeps those in line until retired.
     /// </summary>
-    public decimal PendingBtc
-    {
-        get
-        {
-            var promised = ReceiveBtc is > 0m and var r ? r : TargetSats / 100_000_000m;
-            return MarketRate is > 0m and var m ? Math.Min(promised, PegasusSwapService.WorthAtMarket(Amount, m)) : promised;
-        }
-    }
+    public decimal PendingBtc => ReceiveBtc is > 0m and var r ? r : TargetSats / 100_000_000m;
 
     /// <summary>
     /// Whether the order was made for this amount due. Orders saved before the amount due was kept compare the target
@@ -73,8 +63,10 @@ public class PersistedPegasusSwap
     public long DueSats { get; set; }
     /// <summary>The BTC the exchange says it paid out.</summary>
     public string? PayoutBtc { get; set; }
-    /// <summary>The market price (BTC per XMR) the order was checked against; null on orders made before it was kept.</summary>
-    public string? MarketRate { get; set; }
+    /// <summary>Until when the invoice was kept open for the swap (unix seconds; 0 if it never was).</summary>
+    public long HeldUntil { get; set; }
+    /// <summary>No more keeping open: the invoice was no longer waiting for payment when the exchange had the XMR.</summary>
+    public bool HoldDone { get; set; }
     public int Status { get; set; } = PegasusStatus.New;
     // BTCPay's serializer writes dates as unix seconds; this reads them back.
     [Newtonsoft.Json.JsonConverter(typeof(NBitcoin.JsonConverters.DateTimeToUnixTimeConverter))]
@@ -133,6 +125,12 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
     /// <summary>A market price older than this is looked up again.</summary>
     static readonly TimeSpan PriceListFor = TimeSpan.FromMinutes(1);
     static readonly TimeSpan MarketRateTimeout = TimeSpan.FromSeconds(15);
+    /// <summary>
+    /// While the exchange swaps, the invoice is kept open this long at a time (renewed while it still swaps), so it
+    /// neither expires nor counts as paid before the BTC arrives.
+    /// </summary>
+    static readonly TimeSpan HoldFor = TimeSpan.FromHours(1);
+    static readonly TimeSpan HoldRenewBefore = TimeSpan.FromMinutes(30);
 
     static readonly Newtonsoft.Json.JsonSerializer DetailsSerializer = BlobSerializer.CreateSerializer().Serializer;
     static readonly Regex MinimumPattern = new(@"minimum amount[^\d]*([\d.,]+)", RegexOptions.IgnoreCase);
@@ -159,8 +157,16 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
         /// order is made meanwhile.
         /// </summary>
         public bool Unpersisted;
-        /// <summary>The exchange has the XMR and the order still counts: it should hold the invoice in Processing.</summary>
-        public bool NeedsAdd => !PendingAdded && Received(Payment.Status) && !Abandoned;
+        /// <summary>Until when the invoice was kept open for this swap (default: never).</summary>
+        public DateTimeOffset HeldUntil;
+        /// <summary>The invoice was no longer waiting for payment when the exchange had the XMR: nothing to keep open.</summary>
+        public bool HoldDone;
+        /// <summary>
+        /// The exchange has the XMR and is still swapping: the invoice is kept open (not marked paid) until the BTC
+        /// arrives. Renewed before the last renewal runs out, until the order's follow time ends.
+        /// </summary>
+        public bool NeedsHold(DateTimeOffset now) =>
+            !HoldDone && !GaveUp && InProgress(Payment.Status) && HeldUntil - now < HoldRenewBefore && now - Payment.Created < FollowFor;
         /// <summary>
         /// The order will not pay out: a pending payment recorded for it should stop counting. Not gated on
         /// <see cref="PendingAdded"/>: the payment is written before that flag is saved, so after a crash in between it can
@@ -180,7 +186,7 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
         /// time, retired, or finished without one. An order with a pending payment is kept until its follow time ends, in
         /// case the BTC never comes or is demoted after it settled.
         /// </summary>
-        public bool Done => !NeedsAdd && !NeedsRetire && !Watched && (GaveUp || PendingRetired || Final && !PendingAdded);
+        public bool Done => !NeedsRetire && !Watched && (GaveUp || PendingRetired || Final && !PendingAdded);
     }
 
     class Entry
@@ -283,10 +289,6 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
     /// </summary>
     public static decimal MinimumDeposit(decimal btc, decimal marketRate) =>
         RoundUp(btc / (marketRate * (1m - MarketMarginPercent / 100m)), AmountDecimals);
-
-    /// <summary>What <paramref name="xmr"/> is worth at <paramref name="marketRate"/> less <see cref="MarketMarginPercent"/>, in BTC rounded down to the satoshi.</summary>
-    public static decimal WorthAtMarket(decimal xmr, decimal marketRate) =>
-        decimal.Round(xmr * marketRate * (1m - MarketMarginPercent / 100m), 8, MidpointRounding.ToZero);
 
     /// <summary>Used by tests to wait for background work.</summary>
     public Task Pending(string invoiceId) =>
@@ -569,8 +571,7 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
             if (amount < floor)
                 throw new PegasusException(null, $"Pegasus Swap order {tx.OrderNumber} asks {amount} XMR, less than the {floor} XMR that covers {btc} BTC at the market price");
             var now = Now();
-            var payment = new PegasusPayment(tx.OrderNumber, tx.DepositAddress, tx.DepositMemo, amount, target, tx.Status ?? PegasusStatus.New, now, now, tx.ReceiveAmount, due,
-                MarketRate: market);
+            var payment = new PegasusPayment(tx.OrderNumber, tx.DepositAddress, tx.DepositMemo, amount, target, tx.Status ?? PegasusStatus.New, now, now, tx.ReceiveAmount, due);
             // Hidden until it is saved on the invoice (below): the checkout shows its address only then.
             var created = new Swap { Payment = payment, Unpersisted = true };
             lock (entry)
@@ -640,36 +641,41 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
     }
 
     /// <summary>
-    /// Keeps the invoice's pending payment in step with the order: recorded once the exchange has the XMR (the invoice
-    /// shows as Processing until the BTC arrives), retired if the order is refunded, goes overdue or never pays out.
+    /// Keeps the invoice in step with the order. While the exchange has the XMR and is swapping, the invoice is kept open
+    /// (it neither expires nor counts as paid): only the BTC that arrives can pay it, so a payout smaller than the order
+    /// promised leaves the invoice short rather than paid. A pending payment recorded by 0.13.3 or earlier is still
+    /// retired if the order is refunded, goes overdue or never pays out, and kept in line with the BTC on the invoice.
     /// A failed write is tried again on every round of <see cref="FollowAll"/> until it is done. True when something was done.
     /// </summary>
     async Task<bool> SyncPending(Entry entry, Swap swap)
     {
         if (pendingPayments is null)
             return false;
-        bool add, retire, watch;
+        bool hold, first, retire, watch;
         PegasusPayment payment;
         var now = Now();
         lock (entry)
         {
-            add = swap.NeedsAdd;
+            hold = swap.NeedsHold(now);
+            first = swap.HeldUntil == default;
             retire = swap.NeedsRetire;
             watch = swap.Watched && now - swap.SyncedAt >= SyncEvery;
             payment = swap.Payment;
         }
-        if (add && await pendingPayments.Sync(entry.InvoiceId, entry.PaymentMethodId, payment.OrderNumber, payment.PendingBtc, payment.Created,
-                payment.PayoutBtc, first: true))
+        if (hold)
         {
-            lock (entry)
+            var until = payment.Created + FollowFor < now + HoldFor ? payment.Created + FollowFor : now + HoldFor;
+            switch (await pendingPayments.Hold(entry.InvoiceId, payment.OrderNumber, until, first))
             {
-                swap.PendingAdded = true;
-                // A retirement done while the order was overdue, before the XMR came late, retired nothing: this payment
-                // is new and must be watched until settled BTC replaces it.
-                swap.PendingRetired = false;
-                swap.SyncedAt = now;
+                case HoldResult.Held:
+                    lock (entry)
+                        swap.HeldUntil = until;
+                    return true;
+                case HoldResult.NotOpen:
+                    lock (entry)
+                        swap.HoldDone = true;
+                    return true;
             }
-            return true;
         }
         if (retire && await pendingPayments.Retire(entry.InvoiceId, entry.PaymentMethodId, payment.OrderNumber,
                 swap.GaveUp
@@ -736,7 +742,7 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
                     saved = true;
                 }
                 unsaved = entry.Swaps.Where(s => { lock (s.UnsavedTerms) return s.UnsavedTerms.Count > 0; }).ToArray();
-                unsynced = entry.Swaps.Where(s => !open.Contains(s) && (s.NeedsAdd || s.NeedsRetire || s.Watched)).ToArray();
+                unsynced = entry.Swaps.Where(s => !open.Contains(s) && (s.NeedsHold(now) || s.NeedsRetire || s.Watched)).ToArray();
                 saved |= entry.Unsaved;
             }
             foreach (var swap in unsaved)
@@ -828,14 +834,16 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
                 var swap = new Swap
                 {
                     Payment = new PegasusPayment(s.OrderNumber, s.Address, s.Memo, decimal.Parse(s.Amount, CultureInfo.InvariantCulture), s.TargetSats,
-                        s.Status, s.Created, DateTimeOffset.MinValue, Btc(s.ReceiveBtc), s.DueSats, Btc(s.PayoutBtc), Btc(s.MarketRate)),
+                        s.Status, s.Created, DateTimeOffset.MinValue, Btc(s.ReceiveBtc), s.DueSats, Btc(s.PayoutBtc)),
                     PendingAdded = s.PendingAdded,
                     // Saved by 0.13.2 or earlier, a retirement done while the order was overdue stayed set when the XMR came
                     // late and a pending payment was recorded: that payment was then never retired. Only a refunded or
                     // overdue order keeps its retirement here; any other is checked again (retiring is idempotent, and
                     // the BTC on the invoice decides).
                     PendingRetired = s.PendingRetired && (!s.PendingAdded || s.Status is PegasusStatus.Refund or PegasusStatus.Overdue),
-                    GaveUp = s.GaveUp
+                    GaveUp = s.GaveUp,
+                    HeldUntil = s.HeldUntil > 0 ? DateTimeOffset.FromUnixTimeSeconds(s.HeldUntil) : default,
+                    HoldDone = s.HoldDone
                 };
                 swap.LoggedTxs.UnionWith(s.LoggedTxs ?? []);
                 swap.UnsavedTerms.UnionWith(s.UnsavedTerms ?? []);
@@ -889,7 +897,8 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
                     ReceiveBtc = s.Payment.ReceiveBtc?.ToString(CultureInfo.InvariantCulture),
                     DueSats = s.Payment.DueSats,
                     PayoutBtc = s.Payment.PayoutBtc?.ToString(CultureInfo.InvariantCulture),
-                    MarketRate = s.Payment.MarketRate?.ToString(CultureInfo.InvariantCulture),
+                    HeldUntil = s.HeldUntil == default ? 0 : s.HeldUntil.ToUnixTimeSeconds(),
+                    HoldDone = s.HoldDone,
                     Status = s.Payment.Status,
                     Created = s.Payment.Created,
                     LoggedTxs = s.LoggedTxs.ToArray(),

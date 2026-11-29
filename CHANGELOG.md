@@ -6,7 +6,9 @@
   - **The XMR asked is now never less than the market amount.** It always covers the BTC due (plus the store's buffer) at the market price less 3%. The market price is the lower of the invoice's own XMR rate (the store's rate source) and Pegasus Swap's public price list. When Pegasus Swap's own estimate already asks more, that is used. Customers may pay somewhat more XMR than before; the store no longer takes the loss.
   - **No market price, no Monero.** If neither price can be had, no order is made and the checkout says Monero is unavailable.
   - **An order that asks for less XMR than that floor is never shown.**
-  - **A pending Monero payment never counts for more than its XMR is worth at that market price, less 3%.** A promise above the market can no longer mark an invoice paid in full while the swap runs. Orders made before this update count as before.
+  - **Only the BTC that arrives can pay the invoice.** While Pegasus Swap swaps the customer's XMR, the invoice is now kept open (its expiry is moved an hour at a time, for at most a day, and its monitoring is never shortened) instead of recording a "pending payment" for the BTC the order promised. A payout smaller than promised leaves the invoice short, never paid in full first. The invoice stays "New" while the swap runs, and turns Processing and Settled with the BTC, like any BTC payment.
+  - XMR that Pegasus Swap only reports after the invoice expired is logged as a warning; when the BTC arrives, the invoice shows as paid late, to be marked settled if the customer paid in time.
+  - Pending payments recorded by earlier versions are still kept in line and retired as before.
   - The invoice log says when the XMR asked was raised above Pegasus Swap's estimate, and which market price each order was checked against.
 
 ## 0.13.3
