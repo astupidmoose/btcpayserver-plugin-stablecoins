@@ -206,6 +206,14 @@ public class PegasusTests
         }
         public Task RetireCovered(string invoiceId, PaymentMethodId pmi, string reason) => Task.CompletedTask;
         public List<(string Order, DateTimeOffset Until, bool First)> Holds { get; } = new();
+        public List<string> LegacyChecks { get; } = new();
+        public async Task<LegacyPending> SyncExisting(string invoiceId, PaymentMethodId pmi, string orderNumber, decimal btc, DateTimeOffset orderCreated, decimal? payoutBtc)
+        {
+            LegacyChecks.Add(orderNumber);
+            if (!_counting.ContainsKey(orderNumber))
+                return LegacyPending.None;
+            return await Sync(invoiceId, pmi, orderNumber, btc, orderCreated, payoutBtc, first: true) ? LegacyPending.Found : LegacyPending.Failed;
+        }
         /// <summary>What a hold that does not fail answers: the invoice is open, or no longer waiting for payment.</summary>
         public HoldResult HoldAnswer { get; set; } = HoldResult.Held;
         public Task<HoldResult> Hold(string invoiceId, string orderNumber, DateTimeOffset until, bool first)
@@ -393,6 +401,113 @@ public class PegasusTests
             Assert.False(PendingPayments.KeepOpen(invoice, now.AddHours(1)));
             Assert.Equal(now.AddMinutes(-5), invoice.ExpirationTime);
         }
+    }
+
+    [Fact]
+    public async Task AResumedOverdueOrderIsFollowedAndHeldPastTwelveHoursWithoutTheCheckout()
+    {
+        var pending = new FakePending();
+        var (service, fake) = Create(pending: pending);
+        // Search terms save, so nothing but the order itself keeps the invoice followed.
+        service.WriteSearchTerms = (_, _) => Task.CompletedTask;
+        await Ready(service, Config(), 0.01m);
+        var start = DateTimeOffset.UtcNow;
+        // Overdue first (its retirement flag is set, though nothing was recorded), then the XMR comes late.
+        fake.Status = PegasusStatus.Overdue;
+        service.Now = () => start.AddMinutes(1);
+        await service.FollowAll(CancellationToken.None);
+        fake.Status = PegasusStatus.Exchanging;
+        // Nobody opens the checkout again: only the tracker follows it, every 20 minutes for 23 hours.
+        for (var minutes = 2; minutes <= 23 * 60; minutes += 20)
+        {
+            var at = start.AddMinutes(minutes);
+            service.Now = () => at;
+            await service.FollowAll(CancellationToken.None);
+        }
+        // The hold kept being renewed well past the 12 hours after which idle invoices are forgotten.
+        Assert.True(pending.Holds.Count > 20);
+        Assert.True(pending.Holds[^1].Until > start.AddHours(23));
+        Assert.Empty(pending.Added);
+    }
+
+    /// <summary>A pending payment an earlier version wrote, then crashed before saving that the order had one.</summary>
+    static (PegasusSwapService Service, FakePegasus Fake, FakePending Pending) Unflagged(int status, string? payoutBtc)
+    {
+        var pending = new FakePending();
+        pending.Counting("O1");
+        var (service, fake) = Create(pending: pending);
+        service.Restore("inv1", "store1", Monero.PaymentMethodId, Config(),
+        [
+            new PersistedPegasusSwap { OrderNumber = "O1", Address = FakePegasus.DepositAddress(1), Amount = "2.5", TargetSats = 1_000_000,
+                ReceiveBtc = "0.01", DueSats = 1_000_000, Status = status, Created = DateTimeOffset.UtcNow.AddHours(-1),
+                PendingAdded = false, PayoutBtc = payoutBtc }
+        ]);
+        fake.Created.Add(new JObject { ["depositAmount"] = 2.5m, ["receiveAddress"] = BtcAddress });
+        fake.Status = status;
+        return (service, fake, pending);
+    }
+
+    [Fact]
+    public async Task AnEarlierVersionsUnflaggedPendingPaymentOfAPaidOutOrderIsRetiredOnceTheBtcSettles()
+    {
+        var (service, _, pending) = Unflagged(PegasusStatus.Success, "0.01");
+        pending.Paid = true;
+        await service.FollowAll(CancellationToken.None);
+        Assert.Equal("O1", Assert.Single(pending.RetiredPaid));
+        Assert.Empty(pending.Added);
+    }
+
+    [Fact]
+    public async Task AnEarlierVersionsUnflaggedPendingPaymentOfASwappingOrderIsWatchedUntilTheBtcSettles()
+    {
+        var (service, fake, pending) = Unflagged(PegasusStatus.Exchanging, null);
+        await service.FollowAll(CancellationToken.None);
+        Assert.Equal("O1", Assert.Single(pending.LegacyChecks));
+        Assert.Empty(pending.RetiredPaid);
+
+        // Paid out and settled: retired by the watch, as any recorded pending payment.
+        fake.Status = PegasusStatus.Success;
+        pending.Paid = true;
+        service.Now = () => DateTimeOffset.UtcNow.AddMinutes(3);
+        await service.FollowAll(CancellationToken.None);
+        service.Now = () => DateTimeOffset.UtcNow.AddMinutes(5);
+        await service.FollowAll(CancellationToken.None);
+        Assert.Equal("O1", Assert.Single(pending.RetiredPaid));
+        Assert.Single(pending.LegacyChecks);
+        Assert.Empty(pending.Added);
+    }
+
+    [Fact]
+    public async Task ASavedOrderWithoutAnEarlierPendingPaymentIsCheckedOnceAndNeverGetsOne()
+    {
+        List<PersistedPegasusSwap>? saved = null;
+        var pending = new FakePending();
+        var (service, fake) = Create(pending: pending);
+        service.WriteSwaps = (_, _, swaps) =>
+        {
+            saved = swaps;
+            return Task.CompletedTask;
+        };
+        service.Restore("inv1", "store1", Monero.PaymentMethodId, Config(),
+        [
+            new PersistedPegasusSwap { OrderNumber = "O1", Address = FakePegasus.DepositAddress(1), Amount = "2.5", TargetSats = 1_000_000,
+                ReceiveBtc = "0.01", DueSats = 1_000_000, Status = PegasusStatus.Success, Created = DateTimeOffset.UtcNow.AddHours(-1), PayoutBtc = "0.01" }
+        ]);
+        fake.Created.Add(new JObject { ["depositAmount"] = 2.5m, ["receiveAddress"] = BtcAddress });
+        fake.Status = PegasusStatus.Success;
+        await service.FollowAll(CancellationToken.None);
+        await service.FollowAll(CancellationToken.None);
+        Assert.Equal("O1", Assert.Single(pending.LegacyChecks));
+        Assert.Empty(pending.Added);
+        Assert.True(Assert.Single(saved!).PendingChecked);
+
+        // Orders this version makes never need the check.
+        var (fresh, freshFake) = Create(pending: pending);
+        await Ready(fresh, Config(), 0.01m, "inv2");
+        freshFake.Status = PegasusStatus.Success;
+        fresh.Now = () => DateTimeOffset.UtcNow.AddMinutes(1);
+        await fresh.FollowAll(CancellationToken.None);
+        Assert.Single(pending.LegacyChecks);
     }
 
     [Fact]

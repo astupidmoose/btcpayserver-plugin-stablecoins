@@ -67,6 +67,11 @@ public class PersistedPegasusSwap
     public long HeldUntil { get; set; }
     /// <summary>No more keeping open: the invoice was no longer waiting for payment when the exchange had the XMR.</summary>
     public bool HoldDone { get; set; }
+    /// <summary>
+    /// Checked once for a pending payment an earlier version wrote without saving <see cref="PendingAdded"/> (a crash in
+    /// between). Orders made by this version start checked: they never get one.
+    /// </summary>
+    public bool PendingChecked { get; set; }
     public int Status { get; set; } = PegasusStatus.New;
     // BTCPay's serializer writes dates as unix seconds; this reads them back.
     [Newtonsoft.Json.JsonConverter(typeof(NBitcoin.JsonConverters.DateTimeToUnixTimeConverter))]
@@ -166,7 +171,19 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
         /// arrives. Renewed before the last renewal runs out, until the order's follow time ends.
         /// </summary>
         public bool NeedsHold(DateTimeOffset now) =>
-            !HoldDone && !GaveUp && InProgress(Payment.Status) && HeldUntil - now < HoldRenewBefore && now - Payment.Created < FollowFor;
+            Holding && HeldUntil - now < HoldRenewBefore && now - Payment.Created < FollowFor;
+        /// <summary>
+        /// Still swapping within its follow time, so its hold must keep being renewed: never <see cref="Done"/>, whatever
+        /// the (legacy) retirement flags say. Its follow time ending sets <see cref="GaveUp"/>, which ends this.
+        /// </summary>
+        bool Holding => !HoldDone && !GaveUp && InProgress(Payment.Status);
+        /// <summary>See <see cref="PersistedPegasusSwap.PendingChecked"/>.</summary>
+        public bool PendingChecked;
+        /// <summary>
+        /// Saved by an earlier version, the exchange has (or paid out) the XMR, and no pending payment is known: one may
+        /// exist from a crash before <see cref="PendingAdded"/> was saved. Looked for once, never created.
+        /// </summary>
+        public bool NeedsPendingCheck => !PendingChecked && !PendingAdded && Received(Payment.Status) && !Abandoned;
         /// <summary>
         /// The order will not pay out: a pending payment recorded for it should stop counting. Not gated on
         /// <see cref="PendingAdded"/>: the payment is written before that flag is saved, so after a crash in between it can
@@ -186,7 +203,7 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
         /// time, retired, or finished without one. An order with a pending payment is kept until its follow time ends, in
         /// case the BTC never comes or is demoted after it settled.
         /// </summary>
-        public bool Done => !NeedsRetire && !Watched && (GaveUp || PendingRetired || Final && !PendingAdded);
+        public bool Done => !Holding && !NeedsPendingCheck && !NeedsRetire && !Watched && (GaveUp || PendingRetired || Final && !PendingAdded);
     }
 
     class Entry
@@ -234,6 +251,9 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
 
     /// <summary>Where the invoice's swaps are saved instead of its prompt details; set by tests. Throwing is a failed save.</summary>
     public Func<string, PaymentMethodId, List<PersistedPegasusSwap>, Task>? WriteSwaps { get; set; }
+
+    /// <summary>Where search terms are added instead of the invoice; set by tests. Throwing is a failed write.</summary>
+    public Func<string, List<string>, Task>? WriteSearchTerms { get; set; }
 
     /// <summary>Settable by tests; otherwise Pegasus Swap's own endpoint, or the environment variable's.</summary>
     public Uri BaseUrl { get; set; } = Intents.IntentsDepositService.SafeUrl(Environment.GetEnvironmentVariable(UrlVariable), PegasusClient.DefaultUrl);
@@ -573,7 +593,7 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
             var now = Now();
             var payment = new PegasusPayment(tx.OrderNumber, tx.DepositAddress, tx.DepositMemo, amount, target, tx.Status ?? PegasusStatus.New, now, now, tx.ReceiveAmount, due);
             // Hidden until it is saved on the invoice (below): the checkout shows its address only then.
-            var created = new Swap { Payment = payment, Unpersisted = true };
+            var created = new Swap { Payment = payment, Unpersisted = true, PendingChecked = true };
             lock (entry)
                 entry.Swaps.Add(created);
             await Log(entry.InvoiceId,
@@ -651,16 +671,42 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
     {
         if (pendingPayments is null)
             return false;
-        bool hold, first, retire, watch;
+        bool hold, first, check, retire, watch;
         PegasusPayment payment;
         var now = Now();
         lock (entry)
         {
             hold = swap.NeedsHold(now);
             first = swap.HeldUntil == default;
+            check = swap.NeedsPendingCheck;
             retire = swap.NeedsRetire;
             watch = swap.Watched && now - swap.SyncedAt >= SyncEvery;
             payment = swap.Payment;
+        }
+        var changed = false;
+        if (check)
+        {
+            switch (await pendingPayments.SyncExisting(entry.InvoiceId, entry.PaymentMethodId, payment.OrderNumber, payment.PendingBtc, payment.Created,
+                        payment.PayoutBtc))
+            {
+                case LegacyPending.Found:
+                    // Brought in line with the BTC on the invoice just now; from here it is watched like any recorded one.
+                    lock (entry)
+                    {
+                        swap.PendingAdded = true;
+                        swap.PendingRetired = false;
+                        swap.PendingChecked = true;
+                        swap.SyncedAt = now;
+                    }
+                    watch = false;
+                    changed = true;
+                    break;
+                case LegacyPending.None:
+                    lock (entry)
+                        swap.PendingChecked = true;
+                    changed = true;
+                    break;
+            }
         }
         if (hold)
         {
@@ -670,11 +716,13 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
                 case HoldResult.Held:
                     lock (entry)
                         swap.HeldUntil = until;
-                    return true;
+                    changed = true;
+                    break;
                 case HoldResult.NotOpen:
                     lock (entry)
                         swap.HoldDone = true;
-                    return true;
+                    changed = true;
+                    break;
             }
         }
         if (retire && await pendingPayments.Retire(entry.InvoiceId, entry.PaymentMethodId, payment.OrderNumber,
@@ -696,7 +744,7 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
             lock (entry)
                 swap.SyncedAt = now;
         }
-        return false;
+        return changed;
     }
 
     /// <summary>Follows every open swap, whether or not anyone is looking at the checkout. Called by <see cref="PegasusTracker"/>.</summary>
@@ -742,7 +790,7 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
                     saved = true;
                 }
                 unsaved = entry.Swaps.Where(s => { lock (s.UnsavedTerms) return s.UnsavedTerms.Count > 0; }).ToArray();
-                unsynced = entry.Swaps.Where(s => !open.Contains(s) && (s.NeedsHold(now) || s.NeedsRetire || s.Watched)).ToArray();
+                unsynced = entry.Swaps.Where(s => !open.Contains(s) && (s.NeedsHold(now) || s.NeedsPendingCheck || s.NeedsRetire || s.Watched)).ToArray();
                 saved |= entry.Unsaved;
             }
             foreach (var swap in unsaved)
@@ -843,7 +891,8 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
                     PendingRetired = s.PendingRetired && (!s.PendingAdded || s.Status is PegasusStatus.Refund or PegasusStatus.Overdue),
                     GaveUp = s.GaveUp,
                     HeldUntil = s.HeldUntil > 0 ? DateTimeOffset.FromUnixTimeSeconds(s.HeldUntil) : default,
-                    HoldDone = s.HoldDone
+                    HoldDone = s.HoldDone,
+                    PendingChecked = s.PendingChecked
                 };
                 swap.LoggedTxs.UnionWith(s.LoggedTxs ?? []);
                 swap.UnsavedTerms.UnionWith(s.UnsavedTerms ?? []);
@@ -899,6 +948,7 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
                     PayoutBtc = s.Payment.PayoutBtc?.ToString(CultureInfo.InvariantCulture),
                     HeldUntil = s.HeldUntil == default ? 0 : s.HeldUntil.ToUnixTimeSeconds(),
                     HoldDone = s.HoldDone,
+                    PendingChecked = s.PendingChecked,
                     Status = s.Payment.Status,
                     Created = s.Payment.Created,
                     LoggedTxs = s.LoggedTxs.ToArray(),
@@ -966,7 +1016,7 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
             return true;
         try
         {
-            await invoiceRepository.AddSearchTerms(invoiceId, list);
+            await (WriteSearchTerms ?? invoiceRepository.AddSearchTerms)(invoiceId, list);
             lock (swap.UnsavedTerms)
                 swap.UnsavedTerms.ExceptWith(list);
             return true;

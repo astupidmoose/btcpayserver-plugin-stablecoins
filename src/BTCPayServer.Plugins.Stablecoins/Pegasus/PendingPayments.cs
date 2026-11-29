@@ -25,8 +25,23 @@ public enum HoldResult
     Failed
 }
 
+public enum LegacyPending
+{
+    /// <summary>The invoice has no pending payment for the order.</summary>
+    None,
+    /// <summary>It has one, now brought in line with the BTC on the invoice.</summary>
+    Found,
+    /// <summary>Could not be checked; try again.</summary>
+    Failed
+}
+
 public interface IPendingPayments
 {
+    /// <summary>
+    /// Brings the order's pending payment in line like <see cref="Sync"/>, but only if the invoice already has one (written
+    /// by an earlier version, possibly without its order remembering it): never records a new one.
+    /// </summary>
+    Task<LegacyPending> SyncExisting(string invoiceId, PaymentMethodId pmi, string orderNumber, decimal btc, DateTimeOffset orderCreated, decimal? payoutBtc);
     /// <summary>
     /// Keeps an invoice that is still waiting for payment open until <paramref name="until"/>, without recording any
     /// payment: it neither expires nor counts as paid while the exchange swaps. Never shortens its expiry or its
@@ -64,6 +79,25 @@ public class PendingPayments(
     ILogger<PendingPayments> logger) : IPendingPayments
 {
     public static string PaymentId(string orderNumber) => "pegasus-" + orderNumber;
+
+    public async Task<LegacyPending> SyncExisting(string invoiceId, PaymentMethodId pmi, string orderNumber, decimal btc, DateTimeOffset orderCreated,
+        decimal? payoutBtc)
+    {
+        try
+        {
+            var invoice = await invoiceRepository.GetInvoice(invoiceId);
+            // Payment rows are never deleted (retiring only stops them counting), so one seen here is still there for Sync,
+            // which then never records another.
+            if (invoice?.GetPayments(false).Any(p => p.PaymentMethodId == pmi && p.Id == PaymentId(orderNumber)) != true)
+                return LegacyPending.None;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Could not look for an earlier pending Monero payment on invoice {InvoiceId}; trying again later", invoiceId);
+            return LegacyPending.Failed;
+        }
+        return await Sync(invoiceId, pmi, orderNumber, btc, orderCreated, payoutBtc, first: true) ? LegacyPending.Found : LegacyPending.Failed;
+    }
 
     public async Task<HoldResult> Hold(string invoiceId, string orderNumber, DateTimeOffset until, bool first)
     {
