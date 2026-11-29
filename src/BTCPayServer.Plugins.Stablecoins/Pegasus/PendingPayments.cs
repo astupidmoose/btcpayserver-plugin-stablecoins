@@ -10,12 +10,44 @@ using BTCPayServer.Logging;
 using BTCPayServer.Payments;
 using BTCPayServer.Plugins.Stablecoins.Swap;
 using BTCPayServer.Services.Invoices;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 
 namespace BTCPayServer.Plugins.Stablecoins.Pegasus;
 
+public enum HoldResult
+{
+    /// <summary>The invoice is open until the time asked (or later).</summary>
+    Held,
+    /// <summary>The invoice is not waiting for payment (expired, paid, settled, invalid, or gone): nothing to keep open.</summary>
+    NotOpen,
+    /// <summary>Could not be done; try again.</summary>
+    Failed
+}
+
+public enum LegacyPending
+{
+    /// <summary>The invoice has no pending payment for the order.</summary>
+    None,
+    /// <summary>It has one, now brought in line with the BTC on the invoice.</summary>
+    Found,
+    /// <summary>Could not be checked; try again.</summary>
+    Failed
+}
+
 public interface IPendingPayments
 {
+    /// <summary>
+    /// Brings the order's pending payment in line like <see cref="Sync"/>, but only if the invoice already has one (written
+    /// by an earlier version, possibly without its order remembering it): never records a new one.
+    /// </summary>
+    Task<LegacyPending> SyncExisting(string invoiceId, PaymentMethodId pmi, string orderNumber, decimal btc, DateTimeOffset orderCreated, decimal? payoutBtc);
+    /// <summary>
+    /// Keeps an invoice that is still waiting for payment open until <paramref name="until"/>, without recording any
+    /// payment: it neither expires nor counts as paid while the exchange swaps. Never shortens its expiry or its
+    /// monitoring. <paramref name="first"/> logs why, once per order.
+    /// </summary>
+    Task<HoldResult> Hold(string invoiceId, string orderNumber, DateTimeOffset until, bool first);
     /// <summary>
     /// Records the order's pending payment, or makes it count again, while settled BTC does not cover the order; retires it
     /// once settled BTC does. False when it could not be done and should be tried again; true when done or not needed.
@@ -32,12 +64,14 @@ public interface IPendingPayments
 }
 
 /// <summary>
-/// A Monero payment the exchange has received but not yet paid out in BTC, recorded on the invoice as a Processing payment
-/// for the BTC the order will pay. The invoice then shows as Processing (and does not expire) while the swap runs.
-/// It never settles: the BTC that arrives replaces it, and it stops counting if the order is refunded, goes overdue,
-/// or the BTC never comes.
+/// While the exchange swaps a customer's XMR, the invoice is kept open (<see cref="Hold"/>) so it does not expire, but
+/// nothing counts as paid until the BTC itself arrives: the exchange can pay less than its order says.
+/// Up to 0.13.3, a Processing "pending payment" for the BTC the order promised was recorded instead; those already on
+/// invoices are still kept in line here (retired once the BTC settles, or if the order is refunded, goes overdue or never
+/// pays out), but no new one is recorded.
 /// </summary>
 public class PendingPayments(
+    ApplicationDbContextFactory dbContextFactory,
     PaymentService paymentService,
     InvoiceRepository invoiceRepository,
     PaymentMethodHandlerDictionary handlers,
@@ -45,6 +79,102 @@ public class PendingPayments(
     ILogger<PendingPayments> logger) : IPendingPayments
 {
     public static string PaymentId(string orderNumber) => "pegasus-" + orderNumber;
+
+    public async Task<LegacyPending> SyncExisting(string invoiceId, PaymentMethodId pmi, string orderNumber, decimal btc, DateTimeOffset orderCreated,
+        decimal? payoutBtc)
+    {
+        try
+        {
+            var invoice = await invoiceRepository.GetInvoice(invoiceId);
+            // Payment rows are never deleted (retiring only stops them counting), so one seen here is still there for Sync,
+            // which then never records another.
+            if (invoice?.GetPayments(false).Any(p => p.PaymentMethodId == pmi && p.Id == PaymentId(orderNumber)) != true)
+                return LegacyPending.None;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Could not look for an earlier pending Monero payment on invoice {InvoiceId}; trying again later", invoiceId);
+            return LegacyPending.Failed;
+        }
+        return await Sync(invoiceId, pmi, orderNumber, btc, orderCreated, payoutBtc, first: true) ? LegacyPending.Found : LegacyPending.Failed;
+    }
+
+    public async Task<HoldResult> Hold(string invoiceId, string orderNumber, DateTimeOffset until, bool first)
+    {
+        try
+        {
+            InvoiceEntity? held = null;
+            InvoiceStatus status;
+            for (var attempt = 1; ; attempt++)
+            {
+                await using var ctx = dbContextFactory.CreateContext();
+                var data = await ctx.Invoices.FindAsync(invoiceId);
+                if (data is null)
+                    return HoldResult.NotOpen;
+                var invoice = data.GetBlob();
+                status = invoice.Status;
+                if (!KeepOpen(invoice, until))
+                    break;
+                data.SetBlob(invoice);
+                try
+                {
+                    await ctx.SaveChangesAsync();
+                    held = invoice;
+                    break;
+                }
+                catch (DbUpdateConcurrencyException) when (attempt < 5)
+                {
+                    // BTCPay changed the invoice meanwhile (a payment, a status): read it again.
+                }
+            }
+            if (status != InvoiceStatus.New)
+            {
+                if (first && status == InvoiceStatus.Expired)
+                    await Log(invoiceId, $"Pegasus Swap order {orderNumber} reported the customer's XMR after the invoice expired. When the BTC arrives, " +
+                                         "the invoice shows as paid late: mark it settled if the customer paid in time.", InvoiceEventData.EventSeverity.Warning);
+                return HoldResult.NotOpen;
+            }
+            if (held is not null)
+            {
+                eventAggregator.Publish(new InvoiceDataChangedEvent(held));
+                // BTCPay only checks expiry when it was first due: ask again once the new time has passed.
+                _ = CheckAfter(invoiceId, until);
+            }
+            if (first)
+                await Log(invoiceId, $"Pegasus Swap order {orderNumber} has the customer's XMR. The invoice is kept open until " +
+                                     $"{until.UtcDateTime:yyyy-MM-dd HH:mm} UTC while the swap runs (longer if it is still swapping), " +
+                                     "and counts as paid only once the BTC itself arrives.");
+            return HoldResult.Held;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Could not keep invoice {InvoiceId} open for Pegasus Swap order {OrderNumber}; trying again later", invoiceId, orderNumber);
+            return HoldResult.Failed;
+        }
+    }
+
+    /// <summary>
+    /// Moves a still-waiting invoice's expiry to <paramref name="until"/> (never earlier), and its monitoring to at least an
+    /// hour after, never shortening it, so late BTC is still seen. False when nothing changed: not waiting for payment, or
+    /// already open that long.
+    /// </summary>
+    public static bool KeepOpen(InvoiceEntity invoice, DateTimeOffset until)
+    {
+        if (invoice.Status != InvoiceStatus.New || invoice.ExpirationTime >= until)
+            return false;
+        invoice.ExpirationTime = until;
+        if (invoice.MonitoringExpiration < until + TimeSpan.FromHours(1))
+            invoice.MonitoringExpiration = until + TimeSpan.FromHours(1);
+        return true;
+    }
+
+    async Task CheckAfter(string invoiceId, DateTimeOffset until)
+    {
+        var delay = until - DateTimeOffset.UtcNow + TimeSpan.FromSeconds(1);
+        if (delay > TimeSpan.Zero)
+            await Task.Delay(delay);
+        eventAggregator.Publish(new InvoiceNeedUpdateEvent(invoiceId));
+    }
 
     public static bool IsPending(PaymentEntity payment, SwapToBtcPaymentMethodHandler handler) =>
         payment.PaymentMethodId == handler.PaymentMethodId && handler.ParsePaymentDetails(payment.Details).PendingOrder is not null;

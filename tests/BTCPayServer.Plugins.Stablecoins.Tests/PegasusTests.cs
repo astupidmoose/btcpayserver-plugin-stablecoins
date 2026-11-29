@@ -69,6 +69,10 @@ public class PegasusTests
         /// <summary>Paid-out orders leave out how much BTC they paid.</summary>
         public bool OmitPayout { get; set; }
         public const decimal BtcPerXmr = 0.004m;
+        /// <summary>The public price list's XMR to BTC rate; null serves a list without it.</summary>
+        public decimal? PriceListRate { get; set; }
+        /// <summary>Created orders state this share of the XMR asked as their deposit.</summary>
+        public decimal DepositReplyShare { get; set; } = 1m;
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -76,6 +80,13 @@ public class PegasusTests
             var path = request.RequestUri!.AbsolutePath;
             var query = HttpUtility.ParseQueryString(request.RequestUri.Query);
             JToken json;
+            if (path == "/api/cryptocurrencies.xml")
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("<rates><item><from>BTC</from><to>XMR</to><in>1</in><out>250</out></item>" +
+                                                (PriceListRate is { } rate ? $"<item><from>XMR</from><to>BTC</to><in>1</in><out>{rate.ToString(System.Globalization.CultureInfo.InvariantCulture)}</out></item>" : "") +
+                                                "</rates>", Encoding.UTF8, "application/xml")
+                };
             if (path == "/api/private/get-coin-network")
                 json = query["coin"] == "xmr"
                     ? JObject.Parse("""{"deposit":[{"subName":"XMR"}],"withdraws":[{"subName":"XMR"}]}""")
@@ -108,6 +119,8 @@ public class PegasusTests
                     json["pairs"]!["deposit"]!["address"] = bad;
                 if (OmitReceiveAmount)
                     ((JObject)json["pairs"]!["receive"]!["coin"]!).Remove("value");
+                if (DepositReplyShare != 1m)
+                    json["pairs"]!["deposit"]!["coin"]!["value"] = deposit * DepositReplyShare;
             }
             else if (path == "/api/private/get-transaction")
             {
@@ -192,6 +205,25 @@ public class PegasusTests
             return Task.FromResult(true);
         }
         public Task RetireCovered(string invoiceId, PaymentMethodId pmi, string reason) => Task.CompletedTask;
+        public List<(string Order, DateTimeOffset Until, bool First)> Holds { get; } = new();
+        public List<string> LegacyChecks { get; } = new();
+        public async Task<LegacyPending> SyncExisting(string invoiceId, PaymentMethodId pmi, string orderNumber, decimal btc, DateTimeOffset orderCreated, decimal? payoutBtc)
+        {
+            LegacyChecks.Add(orderNumber);
+            if (!_counting.ContainsKey(orderNumber))
+                return LegacyPending.None;
+            return await Sync(invoiceId, pmi, orderNumber, btc, orderCreated, payoutBtc, first: true) ? LegacyPending.Found : LegacyPending.Failed;
+        }
+        /// <summary>What a hold that does not fail answers: the invoice is open, or no longer waiting for payment.</summary>
+        public HoldResult HoldAnswer { get; set; } = HoldResult.Held;
+        public Task<HoldResult> Hold(string invoiceId, string orderNumber, DateTimeOffset until, bool first)
+        {
+            Calls++;
+            if (Failures > 0 && Failures-- > 0)
+                return Task.FromResult(HoldResult.Failed);
+            Holds.Add((orderNumber, until, first));
+            return Task.FromResult(HoldAnswer);
+        }
         public Task<bool> Retire(string invoiceId, PaymentMethodId pmi, string? orderNumber, string reason)
         {
             Calls++;
@@ -202,7 +234,11 @@ public class PegasusTests
         }
     }
 
-    static (PegasusSwapService Service, FakePegasus Fake) Create(FakePegasus? fake = null, IPendingPayments? pending = null)
+    /// <summary>The market price tests use unless they say otherwise: above the fake exchange's own rate, so its estimate decides.</summary>
+    const decimal Market = 0.005m;
+
+    static (PegasusSwapService Service, FakePegasus Fake) Create(FakePegasus? fake = null, IPendingPayments? pending = null, decimal? market = Market,
+        bool realMarket = false)
     {
         fake ??= new FakePegasus();
         var service = new PegasusSwapService(new PegasusClient(new HttpClient(fake)), null!, NullLogger<PegasusSwapService>.Instance, null, pending)
@@ -210,9 +246,100 @@ public class PegasusTests
             BaseUrl = new Uri("https://pegasus.example.com"),
             Restored = true,
             // Saving on the invoice succeeds unless a test says otherwise.
-            WriteSwaps = (_, _, _) => Task.CompletedTask
+            WriteSwaps = (_, _, _) => Task.CompletedTask,
+            MarketRate = realMarket ? null : (_, _) => Task.FromResult(market)
         };
         return (service, fake);
+    }
+
+    [Fact]
+    public async Task AsksAtLeastWhatTheBtcIsWorthAtTheMarketWhenPegasusPromisesMore()
+    {
+        // The exchange says 1 XMR buys 0.004 BTC, but the market says 0.0035: its order would be generous, and it may then
+        // pay at its real rate. The customer is asked for enough XMR at the market price less the margin.
+        var pending = new FakePending();
+        var (service, fake) = Create(pending: pending, market: 0.0035m);
+        var status = await Ready(service, Config(), 0.01m);
+
+        var floor = PegasusSwapService.MinimumDeposit(0.01m, 0.0035m);
+        Assert.Equal(2.945509m, floor);
+        Assert.Equal(PegasusState.Ready, status.State);
+        Assert.Equal(floor, status.Payment!.Amount);
+        Assert.Equal(floor, Assert.Single(fake.Created)["depositAmount"]!.Value<decimal>());
+
+        // Once the XMR is in, the exchange's promise is never recorded as a payment.
+        fake.Status = PegasusStatus.Confirmation;
+        service.Now = () => DateTimeOffset.UtcNow.AddMinutes(1);
+        await service.FollowAll(CancellationToken.None);
+        Assert.Single(pending.Holds);
+        Assert.Empty(pending.Added);
+    }
+
+    [Fact]
+    public async Task KeepsTheEstimateWhenItAlreadyAsksMoreThanTheMarketFloor()
+    {
+        var (service, fake) = Create(market: 0.005m);
+        var status = await Ready(service, Config(), 0.01m);
+        Assert.Equal(2.5m, status.Payment!.Amount);
+        Assert.True(PegasusSwapService.MinimumDeposit(0.01m, 0.005m) < 2.5m);
+        Assert.Equal(2.5m, Assert.Single(fake.Created)["depositAmount"]!.Value<decimal>());
+    }
+
+    [Fact]
+    public async Task MakesNoOrderWithoutAMarketPrice()
+    {
+        var (service, fake) = Create(market: null);
+        var status = await Ready(service, Config(), 0.01m);
+        Assert.Equal(PegasusState.Failed, status.State);
+        Assert.Null(status.Payment);
+        Assert.Empty(fake.Created);
+
+        (service, fake) = Create(market: 0m);
+        Assert.Equal(PegasusState.Failed, (await Ready(service, Config(), 0.01m)).State);
+        Assert.Empty(fake.Created);
+    }
+
+    [Fact]
+    public async Task NeverShowsAnOrderThatAsksLessXmrThanTheMarketFloor()
+    {
+        // The exchange answers with a smaller deposit than was asked: the customer would send too little.
+        var (service, fake) = Create(new FakePegasus { DepositReplyShare = 0.9m }, market: 0.0035m);
+        var status = await Ready(service, Config(), 0.01m);
+        Assert.Equal(PegasusState.Failed, status.State);
+        Assert.Null(status.Payment);
+        Assert.Single(fake.Created);
+    }
+
+    [Fact]
+    public async Task UsesPegasusSwapsPublicPriceListWhenTheInvoiceHasNoXmrRate()
+    {
+        // No market price is injected: the service reads the invoice (none here) and the exchange's public price list.
+        var (service, fake) = Create(new FakePegasus { PriceListRate = 0.0035m }, realMarket: true);
+        var status = await Ready(service, Config(), 0.01m);
+        Assert.Equal(PegasusSwapService.MinimumDeposit(0.01m, 0.0035m), status.Payment!.Amount);
+        Assert.Contains(fake.Requests, r => r.RequestUri!.AbsolutePath == "/api/cryptocurrencies.xml");
+        Assert.DoesNotContain(fake.Requests, r => r.RequestUri!.AbsolutePath == "/api/cryptocurrencies.xml" && r.Headers.Contains("x-api-public-key"));
+
+        // A list without the pair, and no invoice rate: no order.
+        (service, fake) = Create(new FakePegasus(), realMarket: true);
+        Assert.Equal(PegasusState.Failed, (await Ready(service, Config(), 0.01m)).State);
+        Assert.Empty(fake.Created);
+    }
+
+    [Fact]
+    public void ReadsTheXmrRateFromThePriceList()
+    {
+        const string list = "<rates><item><from>BTC</from><to>XMR</to><in>1</in><out>250</out></item>" +
+                            "<item><from>XMR</from><to>BTC</to><in>2</in><out>0.008</out></item></rates>";
+        Assert.Equal(0.004m, PegasusClient.ParseRate(list, "xmr", "btc"));
+        Assert.Equal(250m, PegasusClient.ParseRate(list, "btc", "xmr"));
+        Assert.Null(PegasusClient.ParseRate(list, "xmr", "eth"));
+        // Two answers for one pair, a zero, garbage, or a document type: no rate.
+        Assert.Null(PegasusClient.ParseRate(list.Replace("</rates>", "<item><from>XMR</from><to>BTC</to><in>1</in><out>0.005</out></item></rates>"), "xmr", "btc"));
+        Assert.Null(PegasusClient.ParseRate("<rates><item><from>XMR</from><to>BTC</to><in>0</in><out>1</out></item></rates>", "xmr", "btc"));
+        Assert.Null(PegasusClient.ParseRate("<rates><item><from>XMR</from><to>BTC</to><in>1</in><out>abc</out></item></rates>", "xmr", "btc"));
+        Assert.Null(PegasusClient.ParseRate("not xml", "xmr", "btc"));
+        Assert.Null(PegasusClient.ParseRate("<!DOCTYPE rates [<!ENTITY x \"1\">]><rates><item><from>XMR</from><to>BTC</to><in>1</in><out>&x;</out></item></rates>", "xmr", "btc"));
     }
 
     async Task<PegasusSwapStatus> Ready(PegasusSwapService service, SwapToBtcPaymentMethodConfig config, decimal btcDue, string invoiceId = "inv1")
@@ -220,6 +347,167 @@ public class PegasusTests
         var status = service.Get(config, "store1", Monero.PaymentMethodId, invoiceId, BtcAddress, btcDue);
         await service.Pending(invoiceId);
         return status.State == PegasusState.Preparing ? service.Get(config, "store1", Monero.PaymentMethodId, invoiceId, BtcAddress, btcDue) : status;
+    }
+
+    /// <summary>An order saved by 0.13.3 or earlier with its pending payment recorded and counting, as found after the update.</summary>
+    static (PegasusSwapService Service, FakePegasus Fake, FakePending Pending) Legacy(int status, string? payoutBtc = null, int hoursOld = 0)
+    {
+        var pending = new FakePending();
+        pending.Counting("O1");
+        var (service, fake) = Create(pending: pending);
+        service.Restore("inv1", "store1", Monero.PaymentMethodId, Config(),
+        [
+            new PersistedPegasusSwap { OrderNumber = "O1", Address = FakePegasus.DepositAddress(1), Amount = "2.5", TargetSats = 1_000_000,
+                ReceiveBtc = "0.01", DueSats = 1_000_000, Status = status, Created = DateTimeOffset.UtcNow.AddHours(-hoursOld),
+                PendingAdded = true, PayoutBtc = payoutBtc }
+        ]);
+        fake.Created.Add(new JObject { ["depositAmount"] = 2.5m, ["receiveAddress"] = BtcAddress });
+        fake.Status = status;
+        return (service, fake, pending);
+    }
+
+    [Fact]
+    public void KeepsOnlyAWaitingInvoiceOpenAndNeverShortensItsMonitoring()
+    {
+        var now = DateTimeOffset.UtcNow;
+        BTCPayServer.Services.Invoices.InvoiceEntity Invoice(BTCPayServer.Client.Models.InvoiceStatus status, int expiresIn, int monitoredFor) => new()
+        {
+            Status = status,
+            ExpirationTime = now.AddMinutes(expiresIn),
+            MonitoringExpiration = now.AddMinutes(monitoredFor)
+        };
+
+        // Waiting, expiring in 10 minutes, monitored for 14 days: open for another hour, monitoring untouched.
+        var invoice = Invoice(BTCPayServer.Client.Models.InvoiceStatus.New, 10, 14 * 24 * 60);
+        Assert.True(PendingPayments.KeepOpen(invoice, now.AddHours(1)));
+        Assert.Equal(now.AddHours(1), invoice.ExpirationTime);
+        Assert.Equal(now.AddMinutes(14 * 24 * 60), invoice.MonitoringExpiration);
+
+        // Monitoring that would end too soon moves to an hour after the hold.
+        invoice = Invoice(BTCPayServer.Client.Models.InvoiceStatus.New, 10, 20);
+        Assert.True(PendingPayments.KeepOpen(invoice, now.AddHours(1)));
+        Assert.Equal(now.AddHours(2), invoice.MonitoringExpiration);
+
+        // Already open longer: never shortened.
+        invoice = Invoice(BTCPayServer.Client.Models.InvoiceStatus.New, 90, 14 * 24 * 60);
+        Assert.False(PendingPayments.KeepOpen(invoice, now.AddHours(1)));
+        Assert.Equal(now.AddMinutes(90), invoice.ExpirationTime);
+
+        // Paid, settled, expired or invalid: left alone.
+        foreach (var status in new[] { BTCPayServer.Client.Models.InvoiceStatus.Processing, BTCPayServer.Client.Models.InvoiceStatus.Settled,
+                     BTCPayServer.Client.Models.InvoiceStatus.Expired, BTCPayServer.Client.Models.InvoiceStatus.Invalid })
+        {
+            invoice = Invoice(status, -5, 14 * 24 * 60);
+            Assert.False(PendingPayments.KeepOpen(invoice, now.AddHours(1)));
+            Assert.Equal(now.AddMinutes(-5), invoice.ExpirationTime);
+        }
+    }
+
+    [Fact]
+    public async Task AResumedOverdueOrderIsFollowedAndHeldPastTwelveHoursWithoutTheCheckout()
+    {
+        var pending = new FakePending();
+        var (service, fake) = Create(pending: pending);
+        // Search terms save, so nothing but the order itself keeps the invoice followed.
+        service.WriteSearchTerms = (_, _) => Task.CompletedTask;
+        await Ready(service, Config(), 0.01m);
+        var start = DateTimeOffset.UtcNow;
+        // Overdue first (its retirement flag is set, though nothing was recorded), then the XMR comes late.
+        fake.Status = PegasusStatus.Overdue;
+        service.Now = () => start.AddMinutes(1);
+        await service.FollowAll(CancellationToken.None);
+        fake.Status = PegasusStatus.Exchanging;
+        // Nobody opens the checkout again: only the tracker follows it, every 20 minutes for 23 hours.
+        for (var minutes = 2; minutes <= 23 * 60; minutes += 20)
+        {
+            var at = start.AddMinutes(minutes);
+            service.Now = () => at;
+            await service.FollowAll(CancellationToken.None);
+        }
+        // The hold kept being renewed well past the 12 hours after which idle invoices are forgotten.
+        Assert.True(pending.Holds.Count > 20);
+        Assert.True(pending.Holds[^1].Until > start.AddHours(23));
+        Assert.Empty(pending.Added);
+    }
+
+    /// <summary>A pending payment an earlier version wrote, then crashed before saving that the order had one.</summary>
+    static (PegasusSwapService Service, FakePegasus Fake, FakePending Pending) Unflagged(int status, string? payoutBtc)
+    {
+        var pending = new FakePending();
+        pending.Counting("O1");
+        var (service, fake) = Create(pending: pending);
+        service.Restore("inv1", "store1", Monero.PaymentMethodId, Config(),
+        [
+            new PersistedPegasusSwap { OrderNumber = "O1", Address = FakePegasus.DepositAddress(1), Amount = "2.5", TargetSats = 1_000_000,
+                ReceiveBtc = "0.01", DueSats = 1_000_000, Status = status, Created = DateTimeOffset.UtcNow.AddHours(-1),
+                PendingAdded = false, PayoutBtc = payoutBtc }
+        ]);
+        fake.Created.Add(new JObject { ["depositAmount"] = 2.5m, ["receiveAddress"] = BtcAddress });
+        fake.Status = status;
+        return (service, fake, pending);
+    }
+
+    [Fact]
+    public async Task AnEarlierVersionsUnflaggedPendingPaymentOfAPaidOutOrderIsRetiredOnceTheBtcSettles()
+    {
+        var (service, _, pending) = Unflagged(PegasusStatus.Success, "0.01");
+        pending.Paid = true;
+        await service.FollowAll(CancellationToken.None);
+        Assert.Equal("O1", Assert.Single(pending.RetiredPaid));
+        Assert.Empty(pending.Added);
+    }
+
+    [Fact]
+    public async Task AnEarlierVersionsUnflaggedPendingPaymentOfASwappingOrderIsWatchedUntilTheBtcSettles()
+    {
+        var (service, fake, pending) = Unflagged(PegasusStatus.Exchanging, null);
+        await service.FollowAll(CancellationToken.None);
+        Assert.Equal("O1", Assert.Single(pending.LegacyChecks));
+        Assert.Empty(pending.RetiredPaid);
+
+        // Paid out and settled: retired by the watch, as any recorded pending payment.
+        fake.Status = PegasusStatus.Success;
+        pending.Paid = true;
+        service.Now = () => DateTimeOffset.UtcNow.AddMinutes(3);
+        await service.FollowAll(CancellationToken.None);
+        service.Now = () => DateTimeOffset.UtcNow.AddMinutes(5);
+        await service.FollowAll(CancellationToken.None);
+        Assert.Equal("O1", Assert.Single(pending.RetiredPaid));
+        Assert.Single(pending.LegacyChecks);
+        Assert.Empty(pending.Added);
+    }
+
+    [Fact]
+    public async Task ASavedOrderWithoutAnEarlierPendingPaymentIsCheckedOnceAndNeverGetsOne()
+    {
+        List<PersistedPegasusSwap>? saved = null;
+        var pending = new FakePending();
+        var (service, fake) = Create(pending: pending);
+        service.WriteSwaps = (_, _, swaps) =>
+        {
+            saved = swaps;
+            return Task.CompletedTask;
+        };
+        service.Restore("inv1", "store1", Monero.PaymentMethodId, Config(),
+        [
+            new PersistedPegasusSwap { OrderNumber = "O1", Address = FakePegasus.DepositAddress(1), Amount = "2.5", TargetSats = 1_000_000,
+                ReceiveBtc = "0.01", DueSats = 1_000_000, Status = PegasusStatus.Success, Created = DateTimeOffset.UtcNow.AddHours(-1), PayoutBtc = "0.01" }
+        ]);
+        fake.Created.Add(new JObject { ["depositAmount"] = 2.5m, ["receiveAddress"] = BtcAddress });
+        fake.Status = PegasusStatus.Success;
+        await service.FollowAll(CancellationToken.None);
+        await service.FollowAll(CancellationToken.None);
+        Assert.Equal("O1", Assert.Single(pending.LegacyChecks));
+        Assert.Empty(pending.Added);
+        Assert.True(Assert.Single(saved!).PendingChecked);
+
+        // Orders this version makes never need the check.
+        var (fresh, freshFake) = Create(pending: pending);
+        await Ready(fresh, Config(), 0.01m, "inv2");
+        freshFake.Status = PegasusStatus.Success;
+        fresh.Now = () => DateTimeOffset.UtcNow.AddMinutes(1);
+        await fresh.FollowAll(CancellationToken.None);
+        Assert.Single(pending.LegacyChecks);
     }
 
     [Fact]
@@ -320,28 +608,130 @@ public class PegasusTests
     }
 
     [Fact]
-    public async Task AReceivedDepositIsAPendingPaymentUntilRefunded()
+    public async Task AReceivedDepositKeepsTheInvoiceOpenButNeverCountsAsPaid()
     {
         var pending = new FakePending();
         var (service, fake) = Create(pending: pending);
         await Ready(service, Config(), 0.01m);
+        var start = DateTimeOffset.UtcNow;
 
         fake.Status = PegasusStatus.Confirmation;
+        service.Now = () => start.AddMinutes(1);
+        await service.FollowAll(CancellationToken.None);
+        // Kept open for an hour; no payment is recorded, so only the BTC itself can pay the invoice.
+        var (order, until, first) = Assert.Single(pending.Holds);
+        Assert.Equal(("O1", start.AddMinutes(61), true), (order, until, first));
+        Assert.Empty(pending.Added);
+
+        // Still swapping a few minutes later: nothing more.
+        fake.Status = PegasusStatus.Exchanging;
+        service.Now = () => start.AddMinutes(3);
+        await service.FollowAll(CancellationToken.None);
+        Assert.Single(pending.Holds);
+
+        // Half an hour before the hold runs out, it is renewed (without logging again).
+        service.Now = () => start.AddMinutes(40);
+        await service.FollowAll(CancellationToken.None);
+        Assert.Equal(2, pending.Holds.Count);
+        Assert.Equal((start.AddMinutes(100), false), (pending.Holds[1].Until, pending.Holds[1].First));
+
+        // Refunded: no more holding; the invoice expires when the last hold runs out.
+        fake.Status = PegasusStatus.Refund;
+        service.Now = () => start.AddMinutes(70);
+        await service.FollowAll(CancellationToken.None);
+        service.Now = () => start.AddMinutes(90);
+        await service.FollowAll(CancellationToken.None);
+        Assert.Equal(2, pending.Holds.Count);
+        Assert.Empty(pending.Added);
+    }
+
+    [Fact]
+    public async Task AShortPayoutLeavesTheInvoiceShortInsteadOfPaid()
+    {
+        // The exchange promised more BTC than it pays out. Nothing but the BTC that arrives is ever recorded, so the invoice
+        // is never counted as paid on the order's promise.
+        var pending = new FakePending();
+        var (service, fake) = Create(pending: pending);
+        await Ready(service, Config(), 0.01m);
+        foreach (var (status, minutes) in new[] { (PegasusStatus.Confirmation, 1), (PegasusStatus.Exchanging, 2), (PegasusStatus.Sending, 3), (PegasusStatus.Success, 4) })
+        {
+            fake.Status = status;
+            service.Now = () => DateTimeOffset.UtcNow.AddMinutes(minutes);
+            await service.FollowAll(CancellationToken.None);
+        }
+        Assert.Empty(pending.Added);
+        Assert.Empty(pending.Reinstated);
+        Assert.Single(pending.Holds);
+        // Paid out: nothing left to keep open.
+        service.Now = () => DateTimeOffset.UtcNow.AddMinutes(45);
+        await service.FollowAll(CancellationToken.None);
+        Assert.Single(pending.Holds);
+    }
+
+    [Fact]
+    public async Task AnInvoiceNoLongerWaitingForPaymentIsNotHeld()
+    {
+        var pending = new FakePending { HoldAnswer = HoldResult.NotOpen };
+        var (service, fake) = Create(pending: pending);
+        await Ready(service, Config(), 0.01m);
+        fake.Status = PegasusStatus.Exchanging;
         service.Now = () => DateTimeOffset.UtcNow.AddMinutes(1);
         await service.FollowAll(CancellationToken.None);
-        Assert.Equal(("O1", 0.01m), Assert.Single(pending.Added));
+        service.Now = () => DateTimeOffset.UtcNow.AddMinutes(50);
+        await service.FollowAll(CancellationToken.None);
+        // Asked once, then never again.
+        Assert.Single(pending.Holds);
+        Assert.Empty(pending.Added);
+    }
 
-        // Later stages of the same order add nothing more.
+    [Fact]
+    public async Task TheHoldIsKeptAcrossARestart()
+    {
+        List<PersistedPegasusSwap>? saved = null;
+        var pending = new FakePending();
+        var (service, fake) = Create(pending: pending);
+        service.WriteSwaps = (_, _, swaps) =>
+        {
+            saved = swaps;
+            return Task.CompletedTask;
+        };
+        await Ready(service, Config(), 0.01m);
+        var start = DateTimeOffset.UtcNow;
         fake.Status = PegasusStatus.Exchanging;
-        service.Now = () => DateTimeOffset.UtcNow.AddMinutes(2);
+        service.Now = () => start.AddMinutes(1);
         await service.FollowAll(CancellationToken.None);
-        Assert.Single(pending.Added);
-        Assert.Empty(pending.Retired);
+        var until = Assert.Single(pending.Holds).Until;
+        Assert.Equal(until.ToUnixTimeSeconds(), Assert.Single(saved!).HeldUntil);
 
-        fake.Status = PegasusStatus.Refund;
-        service.Now = () => DateTimeOffset.UtcNow.AddMinutes(3);
+        // After a restart: not asked again until the hold is about to run out, and then without logging again.
+        var restartedPending = new FakePending();
+        var (restarted, restartedFake) = Create(pending: restartedPending);
+        restarted.Restore("inv1", "store1", Monero.PaymentMethodId, Config(), saved!);
+        restartedFake.Created.Add(new JObject { ["depositAmount"] = 2.5m, ["receiveAddress"] = BtcAddress });
+        restartedFake.Status = PegasusStatus.Exchanging;
+        restarted.Now = () => start.AddMinutes(5);
+        await restarted.FollowAll(CancellationToken.None);
+        Assert.Empty(restartedPending.Holds);
+        restarted.Now = () => start.AddMinutes(45);
+        await restarted.FollowAll(CancellationToken.None);
+        Assert.False(Assert.Single(restartedPending.Holds).First);
+    }
+
+    [Fact]
+    public async Task TheHoldNeverOutlastsTheOrdersFollowTime()
+    {
+        var pending = new FakePending();
+        var (service, fake) = Create(pending: pending);
+        await Ready(service, Config(), 0.01m);
+        var start = DateTimeOffset.UtcNow;
+        fake.Status = PegasusStatus.Stuck;
+        service.Now = () => start.AddHours(23.5);
         await service.FollowAll(CancellationToken.None);
-        Assert.Equal("O1", Assert.Single(pending.Retired));
+        // Held only until the order's 24 hours are over (it was made just before start).
+        Assert.True(Assert.Single(pending.Holds).Until <= start.AddHours(24));
+        service.Now = () => start.AddHours(25);
+        await service.FollowAll(CancellationToken.None);
+        Assert.Single(pending.Holds);
     }
 
     [Fact]
@@ -418,7 +808,7 @@ public class PegasusTests
         fake.Status = PegasusStatus.Exchanging;
         service.Now = () => DateTimeOffset.UtcNow.AddMinutes(1);
         await service.FollowAll(CancellationToken.None);
-        Assert.Single(pending.Added);
+        Assert.Single(pending.Holds);
         foreach (var bad in new Action[] { () => fake.OmitStatus = true, () => { fake.OmitStatus = false; fake.StatusOverride = "soon"; } })
         {
             bad();
@@ -476,7 +866,7 @@ public class PegasusTests
     }
 
     [Fact]
-    public async Task AFailedPendingPaymentWriteIsTriedAgain()
+    public async Task AFailedHoldIsTriedAgain()
     {
         var pending = new FakePending { Failures = 2 };
         var (service, fake) = Create(pending: pending);
@@ -485,22 +875,13 @@ public class PegasusTests
         fake.Status = PegasusStatus.Confirmation;
         service.Now = () => DateTimeOffset.UtcNow.AddMinutes(1);
         await service.FollowAll(CancellationToken.None);
-        Assert.Empty(pending.Added);
-        // The status no longer changes, yet the next rounds try again until it is recorded, and then stop.
+        Assert.Empty(pending.Holds);
+        // The status no longer changes, yet the next rounds try again until it is done, and then stop.
         await service.FollowAll(CancellationToken.None);
         await service.FollowAll(CancellationToken.None);
         await service.FollowAll(CancellationToken.None);
-        Assert.Equal(("O1", 0.01m), Assert.Single(pending.Added));
+        Assert.True(Assert.Single(pending.Holds).First);
         Assert.Equal(3, pending.Calls);
-
-        pending.Failures = 1;
-        fake.Status = PegasusStatus.Refund;
-        service.Now = () => DateTimeOffset.UtcNow.AddMinutes(2);
-        await service.FollowAll(CancellationToken.None);
-        Assert.Empty(pending.Retired);
-        await service.FollowAll(CancellationToken.None);
-        await service.FollowAll(CancellationToken.None);
-        Assert.Equal("O1", Assert.Single(pending.Retired));
     }
 
     [Fact]
@@ -599,15 +980,11 @@ public class PegasusTests
     }
 
     [Fact]
-    public async Task APaidOutOrderIsFollowedUntilItsPendingPaymentIsRetired()
+    public async Task AnEarlierVersionsPaidOutOrderIsFollowedUntilItsPendingPaymentIsRetired()
     {
-        var pending = new FakePending();
-        var (service, fake) = Create(pending: pending);
-        await Ready(service, Config(), 0.01m);
-        fake.Status = PegasusStatus.Success;
-        service.Now = () => DateTimeOffset.UtcNow.AddMinutes(1);
+        var (service, _, pending) = Legacy(PegasusStatus.Success, "0.01");
         await service.FollowAll(CancellationToken.None);
-        Assert.Single(pending.Added);
+        Assert.Empty(pending.Retired);
 
         // Long idle, but within the day: still kept, so the pending payment can be retired if the BTC never comes.
         service.Now = () => DateTimeOffset.UtcNow.AddHours(13);
@@ -616,44 +993,34 @@ public class PegasusTests
         service.Now = () => DateTimeOffset.UtcNow.AddHours(25);
         await service.FollowAll(CancellationToken.None);
         Assert.Equal("O1", Assert.Single(pending.Retired));
+        Assert.Empty(pending.Holds);
     }
 
     [Fact]
-    public async Task APaidOutOrderRetiresItsPendingPaymentOnceTheBtcIsThere()
+    public async Task AnEarlierVersionsPaidOutOrderRetiresItsPendingPaymentOnceTheBtcIsThere()
     {
-        var pending = new FakePending();
-        var (service, fake) = Create(pending: pending);
-        await Ready(service, Config(), 0.01m);
-        fake.Status = PegasusStatus.Success;
-        service.Now = () => DateTimeOffset.UtcNow.AddMinutes(1);
+        var (service, _, pending) = Legacy(PegasusStatus.Success, "0.01");
         await service.FollowAll(CancellationToken.None);
-        Assert.Single(pending.Added);
         Assert.Empty(pending.RetiredPaid);
 
         // The BTC arrived but the listener could not retire the pending payment: the next round does.
         pending.Paid = true;
         service.Now = () => DateTimeOffset.UtcNow.AddMinutes(2);
         await service.FollowAll(CancellationToken.None);
-        await service.FollowAll(CancellationToken.None);
         Assert.Equal("O1", Assert.Single(pending.RetiredPaid));
         // What Pegasus says it paid out decides how much BTC retires the pending payment.
-        Assert.NotEmpty(pending.PayoutsAsked);
-        Assert.True(pending.PayoutsAsked[^1] > 0m);
+        Assert.Equal(0.01m, pending.PayoutsAsked[^1]);
     }
 
     [Fact]
-    public async Task APaidOutOrderIsAskedAgainUntilItSaysHowMuchItPaid()
+    public async Task AnEarlierVersionsPaidOutOrderIsAskedAgainUntilItSaysHowMuchItPaid()
     {
-        var pending = new FakePending();
-        var (service, fake) = Create(pending: pending);
-        await Ready(service, Config(), 0.01m);
-        fake.Status = PegasusStatus.Success;
+        var (service, fake, pending) = Legacy(PegasusStatus.Success);
         fake.OmitPayout = true;
-        service.Now = () => DateTimeOffset.UtcNow.AddMinutes(1);
         await service.FollowAll(CancellationToken.None);
-        Assert.Single(pending.Added);
         Assert.All(pending.PayoutsAsked, p => Assert.Null(p));
         var asked = fake.Requests.Count(r => r.RequestUri!.AbsolutePath == "/api/private/get-transaction");
+        Assert.True(asked > 0);
 
         // The payout amount shows up later: the order is still asked about, and the amount reaches the pending payment.
         fake.OmitPayout = false;
@@ -680,7 +1047,8 @@ public class PegasusTests
         fake.Status = PegasusStatus.Stuck;
         service.Now = () => DateTimeOffset.UtcNow.AddMinutes(1);
         await service.FollowAll(CancellationToken.None);
-        Assert.Single(pending.Added);
+        Assert.Single(pending.Holds);
+        Assert.Empty(pending.Added);
         Assert.Empty(pending.Retired);
 
         service.Now = () => DateTimeOffset.UtcNow.AddHours(25);
@@ -756,30 +1124,23 @@ public class PegasusTests
     }
 
     [Fact]
-    public async Task AnOrderPaidAfterItWentOverdueRetiresItsPendingPaymentOnceTheBtcSettles()
+    public async Task AnOrderPaidAfterItWentOverdueKeepsTheInvoiceOpenWithoutCountingAsPaid()
     {
         var pending = new FakePending();
         var (service, fake) = Create(pending: pending);
         await Ready(service, Config(), 0.01m);
-        // Overdue first: nothing recorded yet, so retiring it does nothing.
+        // Overdue first: nothing to keep open.
         fake.Status = PegasusStatus.Overdue;
         service.Now = () => DateTimeOffset.UtcNow.AddMinutes(1);
         await service.FollowAll(CancellationToken.None);
-        Assert.Empty(pending.Added);
+        Assert.Empty(pending.Holds);
 
-        // The XMR arrives late and the exchange pays out: a pending payment is recorded for it.
-        fake.Status = PegasusStatus.Success;
+        // The XMR arrives late and the exchange swaps it: the invoice is kept open, still without any payment recorded.
+        fake.Status = PegasusStatus.Exchanging;
         service.Now = () => DateTimeOffset.UtcNow.AddMinutes(2);
         await service.FollowAll(CancellationToken.None);
-        Assert.Equal("O1", Assert.Single(pending.Added).Order);
-
-        // The BTC settles: the pending payment must stop counting, or the invoice shows as paid twice.
-        pending.Paid = true;
-        service.Now = () => DateTimeOffset.UtcNow.AddMinutes(4);
-        await service.FollowAll(CancellationToken.None);
-        service.Now = () => DateTimeOffset.UtcNow.AddMinutes(6);
-        await service.FollowAll(CancellationToken.None);
-        Assert.Equal("O1", Assert.Single(pending.RetiredPaid));
+        Assert.Equal("O1", Assert.Single(pending.Holds).Order);
+        Assert.Empty(pending.Added);
     }
 
     [Fact]
@@ -930,24 +1291,17 @@ public class PegasusTests
     }
 
     [Fact]
-    public async Task APendingPaymentCountsAgainWhenTheBtcThatRetiredItIsDemoted()
+    public async Task AnEarlierVersionsPendingPaymentCountsAgainWhenTheBtcThatRetiredItIsDemoted()
     {
-        var pending = new FakePending();
-        var (service, fake) = Create(pending: pending);
-        await Ready(service, Config(), 0.01m);
-        fake.Status = PegasusStatus.Success;
-        service.Now = () => DateTimeOffset.UtcNow.AddMinutes(1);
-        await service.FollowAll(CancellationToken.None);
-        Assert.Single(pending.Added);
-
+        var (service, _, pending) = Legacy(PegasusStatus.Success, "0.01");
         pending.Paid = true;
-        service.Now = () => DateTimeOffset.UtcNow.AddMinutes(3);
+        service.Now = () => DateTimeOffset.UtcNow.AddMinutes(1);
         await service.FollowAll(CancellationToken.None);
         Assert.Equal("O1", Assert.Single(pending.RetiredPaid));
 
         // A reorganization demotes the BTC: the order's pending payment counts again.
         pending.Paid = false;
-        service.Now = () => DateTimeOffset.UtcNow.AddMinutes(5);
+        service.Now = () => DateTimeOffset.UtcNow.AddMinutes(3);
         await service.FollowAll(CancellationToken.None);
         Assert.Equal("O1", Assert.Single(pending.Reinstated));
     }
