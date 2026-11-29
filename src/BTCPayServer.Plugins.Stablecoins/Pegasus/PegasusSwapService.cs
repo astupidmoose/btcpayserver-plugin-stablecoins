@@ -29,10 +29,23 @@ public record PegasusPayment(
     DateTimeOffset CheckedAt,
     decimal? ReceiveBtc = null,
     long DueSats = 0,
-    decimal? PayoutBtc = null)
+    decimal? PayoutBtc = null,
+    decimal? MarketRate = null)
 {
-    /// <summary>What the pending payment is recorded as: the order's BTC, or what was asked for.</summary>
-    public decimal PendingBtc => ReceiveBtc is > 0m and var r ? r : TargetSats / 100_000_000m;
+    /// <summary>
+    /// What the pending payment is recorded as: the order's BTC (or what was asked for), but never more than the XMR is
+    /// worth at the market price the order was checked against, less <see cref="PegasusSwapService.MarketMarginPercent"/>.
+    /// The exchange can pay less than its order says; a promise above the market never marks an invoice paid on its own.
+    /// Orders made before the market price was kept count as before.
+    /// </summary>
+    public decimal PendingBtc
+    {
+        get
+        {
+            var promised = ReceiveBtc is > 0m and var r ? r : TargetSats / 100_000_000m;
+            return MarketRate is > 0m and var m ? Math.Min(promised, PegasusSwapService.WorthAtMarket(Amount, m)) : promised;
+        }
+    }
 
     /// <summary>
     /// Whether the order was made for this amount due. Orders saved before the amount due was kept compare the target
@@ -60,6 +73,8 @@ public class PersistedPegasusSwap
     public long DueSats { get; set; }
     /// <summary>The BTC the exchange says it paid out.</summary>
     public string? PayoutBtc { get; set; }
+    /// <summary>The market price (BTC per XMR) the order was checked against; null on orders made before it was kept.</summary>
+    public string? MarketRate { get; set; }
     public int Status { get; set; } = PegasusStatus.New;
     // BTCPay's serializer writes dates as unix seconds; this reads them back.
     [Newtonsoft.Json.JsonConverter(typeof(NBitcoin.JsonConverters.DateTimeToUnixTimeConverter))]
@@ -109,6 +124,15 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
     const int MaxSwapsPerInvoice = 6;
     /// <summary>Orders created for one checkout before giving up on getting one that pays what is due.</summary>
     const int MaxCreateAttempts = 3;
+    /// <summary>
+    /// How far below the market price the exchange may pay without the invoice ending short: the XMR asked is always enough
+    /// for the BTC due (plus the store's buffer) at the market price less this, whatever the exchange's own rate says.
+    /// Covers the exchange's usual spread and the XMR price moving while the swap runs.
+    /// </summary>
+    public const decimal MarketMarginPercent = 3m;
+    /// <summary>A market price older than this is looked up again.</summary>
+    static readonly TimeSpan PriceListFor = TimeSpan.FromMinutes(1);
+    static readonly TimeSpan MarketRateTimeout = TimeSpan.FromSeconds(15);
 
     static readonly Newtonsoft.Json.JsonSerializer DetailsSerializer = BlobSerializer.CreateSerializer().Serializer;
     static readonly Regex MinimumPattern = new(@"minimum amount[^\d]*([\d.,]+)", RegexOptions.IgnoreCase);
@@ -207,6 +231,62 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
 
     /// <summary>Settable by tests; otherwise Pegasus Swap's own endpoint, or the environment variable's.</summary>
     public Uri BaseUrl { get; set; } = Intents.IntentsDepositService.SafeUrl(Environment.GetEnvironmentVariable(UrlVariable), PegasusClient.DefaultUrl);
+
+    /// <summary>
+    /// The market price of XMR in BTC for an invoice, or null when none can be found (no order is then made). Settable by
+    /// tests; otherwise <see cref="LowestMarketRate"/>.
+    /// </summary>
+    public Func<string, CancellationToken, Task<decimal?>>? MarketRate { get; set; }
+
+    /// <summary>A class, so a checkout on another thread never reads half of one.</summary>
+    sealed record PriceList(decimal Rate, DateTimeOffset At);
+    volatile PriceList? _priceList;
+
+    /// <summary>
+    /// The lower of two independent prices, so neither one being wrong high can make the customer send too little: the
+    /// invoice's own XMR rate (the store's rate source, as BTCPay worked it out when the invoice was made) and Pegasus
+    /// Swap's public price list (the floating rate it actually pays at). Either alone when the other cannot be had.
+    /// </summary>
+    async Task<decimal?> LowestMarketRate(string invoiceId, CancellationToken cancellationToken)
+    {
+        decimal? invoiceRate = null, listRate = null;
+        try
+        {
+            if (await invoiceRepository.GetInvoice(invoiceId) is { } invoice &&
+                invoice.TryGetRate(new BTCPayServer.Rating.CurrencyPair("XMR", "BTC"), out var r) && r > 0m)
+                invoiceRate = r;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Could not read the XMR rate of invoice {InvoiceId}", invoiceId);
+        }
+        try
+        {
+            if (_priceList is { } cached && Now() - cached.At < PriceListFor)
+                listRate = cached.Rate;
+            else if (await client.PublicRate(BaseUrl, DepositCoin, ReceiveCoin, cancellationToken) is > 0m and var p)
+            {
+                _priceList = new PriceList(p, Now());
+                listRate = p;
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Could not read Pegasus Swap's public price list");
+        }
+        return invoiceRate is { } a && listRate is { } b ? Math.Min(a, b) : invoiceRate ?? listRate;
+    }
+
+    /// <summary>
+    /// The least XMR that pays <paramref name="btc"/> at <paramref name="marketRate"/> (BTC per XMR) less
+    /// <see cref="MarketMarginPercent"/>, rounded up to what is sent.
+    /// </summary>
+    public static decimal MinimumDeposit(decimal btc, decimal marketRate) =>
+        RoundUp(btc / (marketRate * (1m - MarketMarginPercent / 100m)), AmountDecimals);
+
+    /// <summary>What <paramref name="xmr"/> is worth at <paramref name="marketRate"/> less <see cref="MarketMarginPercent"/>, in BTC rounded down to the satoshi.</summary>
+    public static decimal WorthAtMarket(decimal xmr, decimal marketRate) =>
+        decimal.Round(xmr * marketRate * (1m - MarketMarginPercent / 100m), 8, MidpointRounding.ToZero);
 
     /// <summary>Used by tests to wait for background work.</summary>
     public Task Pending(string invoiceId) =>
@@ -434,7 +514,20 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
                 : await client.Estimate(BaseUrl, keys, DepositCoin, depositNetwork, ReceiveCoin, receiveNetwork, btc, "receive", CancellationToken.None);
             var xmr = DepositFromEstimate(estimate, btc) ??
                       throw new PegasusException(null, $"Unexpected estimate for {btc} BTC: amount {estimate.Amount}, receive {estimate.Receive}");
-            var deposit = RoundUp(xmr, AmountDecimals);
+            // Never trust the exchange's rate alone: it can promise more than the market and then pay at its real rate. The
+            // XMR asked always covers the BTC due (plus the buffer) at the market price less the margin. Without a market
+            // price no order is made, so Monero is never offered unchecked.
+            decimal market;
+            using (var timeout = new CancellationTokenSource(MarketRateTimeout))
+                market = await (MarketRate ?? LowestMarketRate)(entry.InvoiceId, timeout.Token) is > 0m and var m
+                    ? m
+                    : throw new PegasusException(null, "No market price for XMR could be found to check Pegasus Swap's rate against");
+            var floor = MinimumDeposit(btc, market);
+            var deposit = Math.Max(RoundUp(xmr, AmountDecimals), floor);
+            if (deposit > RoundUp(xmr, AmountDecimals))
+                await Log(entry.InvoiceId,
+                    $"Pegasus Swap's estimate asked {RoundUp(xmr, AmountDecimals)} XMR for {btc} BTC, more BTC per XMR than the market price of {market} BTC per XMR. " +
+                    $"Asking {deposit} XMR instead, so the BTC is covered even if Pegasus Swap pays {MarketMarginPercent}% below the market price.");
             CheckLimits(estimate, deposit);
             var request = new PegasusCreateRequest
             {
@@ -472,8 +565,12 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
                     ? $"The swap does not say where it pays; expected this invoice's address {btcAddress}"
                     : $"The swap pays {tx.ReceiveAddress}, not this invoice's address {btcAddress}");
             var amount = tx.DepositAmount is > 0m and var a ? RoundUp(a, AmountDecimals) : request.DepositAmount;
+            // The customer sends what the order says: an order that asks less than the market floor is never shown.
+            if (amount < floor)
+                throw new PegasusException(null, $"Pegasus Swap order {tx.OrderNumber} asks {amount} XMR, less than the {floor} XMR that covers {btc} BTC at the market price");
             var now = Now();
-            var payment = new PegasusPayment(tx.OrderNumber, tx.DepositAddress, tx.DepositMemo, amount, target, tx.Status ?? PegasusStatus.New, now, now, tx.ReceiveAmount, due);
+            var payment = new PegasusPayment(tx.OrderNumber, tx.DepositAddress, tx.DepositMemo, amount, target, tx.Status ?? PegasusStatus.New, now, now, tx.ReceiveAmount, due,
+                MarketRate: market);
             // Hidden until it is saved on the invoice (below): the checkout shows its address only then.
             var created = new Swap { Payment = payment, Unpersisted = true };
             lock (entry)
@@ -481,7 +578,7 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
             await Log(entry.InvoiceId,
                 $"Monero: send {amount} XMR to {payment.Address}" + (payment.Memo is null ? "" : $" with memo {payment.Memo}") +
                 $". Pegasus Swap order {tx.OrderNumber} (fixed rate): " + (tx.ReceiveAmount is { } out_ ? $"{out_} BTC" : $"{btc} BTC asked") +
-                $" to {btcAddress}. A swap that cannot complete is refunded in XMR to {refund}.");
+                $" to {btcAddress}, checked against the market price of {market} BTC per XMR. A swap that cannot complete is refunded in XMR to {refund}.");
             // Support can find the invoice by pasting the order number or the deposit address into the invoice search.
             await SearchTerms(entry.InvoiceId, created, payment.Address, tx.OrderNumber);
             await Save(entry);
@@ -731,7 +828,7 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
                 var swap = new Swap
                 {
                     Payment = new PegasusPayment(s.OrderNumber, s.Address, s.Memo, decimal.Parse(s.Amount, CultureInfo.InvariantCulture), s.TargetSats,
-                        s.Status, s.Created, DateTimeOffset.MinValue, Btc(s.ReceiveBtc), s.DueSats, Btc(s.PayoutBtc)),
+                        s.Status, s.Created, DateTimeOffset.MinValue, Btc(s.ReceiveBtc), s.DueSats, Btc(s.PayoutBtc), Btc(s.MarketRate)),
                     PendingAdded = s.PendingAdded,
                     // Saved by 0.13.2 or earlier, a retirement done while the order was overdue stayed set when the XMR came
                     // late and a pending payment was recorded: that payment was then never retired. Only a refunded or
@@ -792,6 +889,7 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
                     ReceiveBtc = s.Payment.ReceiveBtc?.ToString(CultureInfo.InvariantCulture),
                     DueSats = s.Payment.DueSats,
                     PayoutBtc = s.Payment.PayoutBtc?.ToString(CultureInfo.InvariantCulture),
+                    MarketRate = s.Payment.MarketRate?.ToString(CultureInfo.InvariantCulture),
                     Status = s.Payment.Status,
                     Created = s.Payment.Created,
                     LoggedTxs = s.LoggedTxs.ToArray(),

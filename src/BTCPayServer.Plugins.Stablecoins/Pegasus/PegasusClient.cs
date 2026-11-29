@@ -91,6 +91,50 @@ public class PegasusClient(HttpClient http)
         };
     }
 
+    /// <summary>
+    /// Pegasus Swap's public price list (no keys): what one <paramref name="from"/> buys in <paramref name="to"/> at its
+    /// floating rate, or null when the list does not give it.
+    /// </summary>
+    public async Task<decimal?> PublicRate(Uri baseUrl, string from, string to, CancellationToken cancellationToken)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Get, new Uri(baseUrl.ToString().TrimEnd('/') + "/api/cryptocurrencies.xml"));
+        using var res = await http.SendAsync(req, cancellationToken);
+        if (!res.IsSuccessStatusCode)
+            throw new PegasusException((int)res.StatusCode, $"Pegasus Swap's price list returned HTTP {(int)res.StatusCode}");
+        return ParseRate(await res.Content.ReadAsStringAsync(cancellationToken), from, to);
+    }
+
+    /// <summary>The rate of the price list's one <paramref name="from"/> to <paramref name="to"/> item (out ÷ in); null if absent, unreadable or not positive.</summary>
+    public static decimal? ParseRate(string xml, string from, string to)
+    {
+        System.Xml.Linq.XDocument doc;
+        try
+        {
+            // DTDs refused outright: the list can neither expand entities nor pull in anything else.
+            using var text = new System.IO.StringReader(xml);
+            using var reader = System.Xml.XmlReader.Create(text, new System.Xml.XmlReaderSettings
+            {
+                DtdProcessing = System.Xml.DtdProcessing.Prohibit,
+                XmlResolver = null
+            });
+            doc = System.Xml.Linq.XDocument.Load(reader);
+        }
+        catch (System.Xml.XmlException)
+        {
+            return null;
+        }
+        static decimal? Number(System.Xml.Linq.XElement item, string name) =>
+            decimal.TryParse(item.Element(name)?.Value.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var d) ? d : null;
+        var items = doc.Root?.Elements("item")
+            .Where(i => string.Equals(i.Element("from")?.Value.Trim(), from, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(i.Element("to")?.Value.Trim(), to, StringComparison.OrdinalIgnoreCase))
+            .ToList() ?? [];
+        // Two different answers for one pair: trust neither.
+        if (items.Count != 1)
+            return null;
+        return Number(items[0], "in") is > 0m and var input && Number(items[0], "out") is > 0m and var output ? output / input : null;
+    }
+
     /// <summary>Some responses wrap the object in "data" or "result"; use the one that has <paramref name="field"/>.</summary>
     static JToken Unwrap(JToken json, string field)
     {

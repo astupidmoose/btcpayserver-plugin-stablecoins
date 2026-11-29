@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.13.4
+
+- **Fix: a Monero payment could leave an invoice short when Pegasus Swap paid less than its order said.** The plugin asked the customer for the XMR that Pegasus Swap's fixed-rate order quoted, and trusted the BTC the order promised. When Pegasus Swap's quote was better than the market and it then paid at its real rate, the invoice ended up short, after it had already shown as paid in full.
+  - **The XMR asked is now never less than the market amount.** It always covers the BTC due (plus the store's buffer) at the market price less 3%. The market price is the lower of the invoice's own XMR rate (the store's rate source) and Pegasus Swap's public price list. When Pegasus Swap's own estimate already asks more, that is used. Customers may pay somewhat more XMR than before; the store no longer takes the loss.
+  - **No market price, no Monero.** If neither price can be had, no order is made and the checkout says Monero is unavailable.
+  - **An order that asks for less XMR than that floor is never shown.**
+  - **A pending Monero payment never counts for more than its XMR is worth at that market price, less 3%.** A promise above the market can no longer mark an invoice paid in full while the swap runs. Orders made before this update count as before.
+  - The invoice log says when the XMR asked was raised above Pegasus Swap's estimate, and which market price each order was checked against.
+
 ## 0.13.3
 
 - **Fix: a Monero payment that arrived after its swap went overdue was counted twice.** When the customer's XMR reached Pegasus Swap after the order was marked overdue, the plugin recorded a pending payment for the BTC to come, but a leftover "retired" mark from the overdue phase meant that pending payment was never watched. Once the real BTC arrived and settled, both counted: the invoice showed as overpaid, with a "Pending, Pegasus Swap order …" row that never went away. A newly recorded pending payment now clears that mark, so it stops counting as soon as settled BTC replaces it.

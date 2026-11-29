@@ -69,6 +69,10 @@ public class PegasusTests
         /// <summary>Paid-out orders leave out how much BTC they paid.</summary>
         public bool OmitPayout { get; set; }
         public const decimal BtcPerXmr = 0.004m;
+        /// <summary>The public price list's XMR to BTC rate; null serves a list without it.</summary>
+        public decimal? PriceListRate { get; set; }
+        /// <summary>Created orders state this share of the XMR asked as their deposit.</summary>
+        public decimal DepositReplyShare { get; set; } = 1m;
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -76,6 +80,13 @@ public class PegasusTests
             var path = request.RequestUri!.AbsolutePath;
             var query = HttpUtility.ParseQueryString(request.RequestUri.Query);
             JToken json;
+            if (path == "/api/cryptocurrencies.xml")
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("<rates><item><from>BTC</from><to>XMR</to><in>1</in><out>250</out></item>" +
+                                                (PriceListRate is { } rate ? $"<item><from>XMR</from><to>BTC</to><in>1</in><out>{rate.ToString(System.Globalization.CultureInfo.InvariantCulture)}</out></item>" : "") +
+                                                "</rates>", Encoding.UTF8, "application/xml")
+                };
             if (path == "/api/private/get-coin-network")
                 json = query["coin"] == "xmr"
                     ? JObject.Parse("""{"deposit":[{"subName":"XMR"}],"withdraws":[{"subName":"XMR"}]}""")
@@ -108,6 +119,8 @@ public class PegasusTests
                     json["pairs"]!["deposit"]!["address"] = bad;
                 if (OmitReceiveAmount)
                     ((JObject)json["pairs"]!["receive"]!["coin"]!).Remove("value");
+                if (DepositReplyShare != 1m)
+                    json["pairs"]!["deposit"]!["coin"]!["value"] = deposit * DepositReplyShare;
             }
             else if (path == "/api/private/get-transaction")
             {
@@ -202,7 +215,11 @@ public class PegasusTests
         }
     }
 
-    static (PegasusSwapService Service, FakePegasus Fake) Create(FakePegasus? fake = null, IPendingPayments? pending = null)
+    /// <summary>The market price tests use unless they say otherwise: above the fake exchange's own rate, so its estimate decides.</summary>
+    const decimal Market = 0.005m;
+
+    static (PegasusSwapService Service, FakePegasus Fake) Create(FakePegasus? fake = null, IPendingPayments? pending = null, decimal? market = Market,
+        bool realMarket = false)
     {
         fake ??= new FakePegasus();
         var service = new PegasusSwapService(new PegasusClient(new HttpClient(fake)), null!, NullLogger<PegasusSwapService>.Instance, null, pending)
@@ -210,9 +227,139 @@ public class PegasusTests
             BaseUrl = new Uri("https://pegasus.example.com"),
             Restored = true,
             // Saving on the invoice succeeds unless a test says otherwise.
-            WriteSwaps = (_, _, _) => Task.CompletedTask
+            WriteSwaps = (_, _, _) => Task.CompletedTask,
+            MarketRate = realMarket ? null : (_, _) => Task.FromResult(market)
         };
         return (service, fake);
+    }
+
+    [Fact]
+    public async Task AsksAtLeastWhatTheBtcIsWorthAtTheMarketWhenPegasusPromisesMore()
+    {
+        // The exchange says 1 XMR buys 0.004 BTC, but the market says 0.0035: its order would be generous, and it may then
+        // pay at its real rate. The customer is asked for enough XMR at the market price less the margin.
+        var pending = new FakePending();
+        var (service, fake) = Create(pending: pending, market: 0.0035m);
+        var status = await Ready(service, Config(), 0.01m);
+
+        var floor = PegasusSwapService.MinimumDeposit(0.01m, 0.0035m);
+        Assert.Equal(2.945509m, floor);
+        Assert.Equal(PegasusState.Ready, status.State);
+        Assert.Equal(floor, status.Payment!.Amount);
+        Assert.Equal(floor, Assert.Single(fake.Created)["depositAmount"]!.Value<decimal>());
+        Assert.Equal(0.0035m, status.Payment.MarketRate);
+
+        // Once the XMR is in, the pending payment counts what the XMR is worth at the market, not the exchange's promise.
+        fake.Status = PegasusStatus.Confirmation;
+        service.Now = () => DateTimeOffset.UtcNow.AddMinutes(1);
+        await service.FollowAll(CancellationToken.None);
+        var (order, btc) = Assert.Single(pending.Added);
+        Assert.Equal("O1", order);
+        Assert.Equal(PegasusSwapService.WorthAtMarket(floor, 0.0035m), btc);
+        Assert.True(btc >= 0.01m && btc < floor * FakePegasus.BtcPerXmr);
+    }
+
+    [Fact]
+    public async Task KeepsTheEstimateWhenItAlreadyAsksMoreThanTheMarketFloor()
+    {
+        var (service, fake) = Create(market: 0.005m);
+        var status = await Ready(service, Config(), 0.01m);
+        Assert.Equal(2.5m, status.Payment!.Amount);
+        Assert.True(PegasusSwapService.MinimumDeposit(0.01m, 0.005m) < 2.5m);
+        Assert.Equal(2.5m, Assert.Single(fake.Created)["depositAmount"]!.Value<decimal>());
+    }
+
+    [Fact]
+    public async Task MakesNoOrderWithoutAMarketPrice()
+    {
+        var (service, fake) = Create(market: null);
+        var status = await Ready(service, Config(), 0.01m);
+        Assert.Equal(PegasusState.Failed, status.State);
+        Assert.Null(status.Payment);
+        Assert.Empty(fake.Created);
+
+        (service, fake) = Create(market: 0m);
+        Assert.Equal(PegasusState.Failed, (await Ready(service, Config(), 0.01m)).State);
+        Assert.Empty(fake.Created);
+    }
+
+    [Fact]
+    public async Task NeverShowsAnOrderThatAsksLessXmrThanTheMarketFloor()
+    {
+        // The exchange answers with a smaller deposit than was asked: the customer would send too little.
+        var (service, fake) = Create(new FakePegasus { DepositReplyShare = 0.9m }, market: 0.0035m);
+        var status = await Ready(service, Config(), 0.01m);
+        Assert.Equal(PegasusState.Failed, status.State);
+        Assert.Null(status.Payment);
+        Assert.Single(fake.Created);
+    }
+
+    [Fact]
+    public async Task UsesPegasusSwapsPublicPriceListWhenTheInvoiceHasNoXmrRate()
+    {
+        // No market price is injected: the service reads the invoice (none here) and the exchange's public price list.
+        var (service, fake) = Create(new FakePegasus { PriceListRate = 0.0035m }, realMarket: true);
+        var status = await Ready(service, Config(), 0.01m);
+        Assert.Equal(PegasusSwapService.MinimumDeposit(0.01m, 0.0035m), status.Payment!.Amount);
+        Assert.Contains(fake.Requests, r => r.RequestUri!.AbsolutePath == "/api/cryptocurrencies.xml");
+        Assert.DoesNotContain(fake.Requests, r => r.RequestUri!.AbsolutePath == "/api/cryptocurrencies.xml" && r.Headers.Contains("x-api-public-key"));
+
+        // A list without the pair, and no invoice rate: no order.
+        (service, fake) = Create(new FakePegasus(), realMarket: true);
+        Assert.Equal(PegasusState.Failed, (await Ready(service, Config(), 0.01m)).State);
+        Assert.Empty(fake.Created);
+    }
+
+    [Fact]
+    public void ReadsTheXmrRateFromThePriceList()
+    {
+        const string list = "<rates><item><from>BTC</from><to>XMR</to><in>1</in><out>250</out></item>" +
+                            "<item><from>XMR</from><to>BTC</to><in>2</in><out>0.008</out></item></rates>";
+        Assert.Equal(0.004m, PegasusClient.ParseRate(list, "xmr", "btc"));
+        Assert.Equal(250m, PegasusClient.ParseRate(list, "btc", "xmr"));
+        Assert.Null(PegasusClient.ParseRate(list, "xmr", "eth"));
+        // Two answers for one pair, a zero, garbage, or a document type: no rate.
+        Assert.Null(PegasusClient.ParseRate(list.Replace("</rates>", "<item><from>XMR</from><to>BTC</to><in>1</in><out>0.005</out></item></rates>"), "xmr", "btc"));
+        Assert.Null(PegasusClient.ParseRate("<rates><item><from>XMR</from><to>BTC</to><in>0</in><out>1</out></item></rates>", "xmr", "btc"));
+        Assert.Null(PegasusClient.ParseRate("<rates><item><from>XMR</from><to>BTC</to><in>1</in><out>abc</out></item></rates>", "xmr", "btc"));
+        Assert.Null(PegasusClient.ParseRate("not xml", "xmr", "btc"));
+        Assert.Null(PegasusClient.ParseRate("<!DOCTYPE rates [<!ENTITY x \"1\">]><rates><item><from>XMR</from><to>BTC</to><in>1</in><out>&x;</out></item></rates>", "xmr", "btc"));
+    }
+
+    [Fact]
+    public void APendingPaymentNeverCountsMoreThanTheXmrIsWorthAtTheMarket()
+    {
+        var created = DateTimeOffset.UtcNow;
+        // The order promises 0.01 BTC for 2 XMR; at a market price of 0.004 the XMR is worth 0.008, less the margin.
+        var generous = new PegasusPayment("O1", "addr", null, 2m, 1_000_000, PegasusStatus.Confirmation, created, created, 0.01m, 1_000_000, MarketRate: 0.004m);
+        Assert.Equal(0.00776m, generous.PendingBtc);
+        // A promise below the market value counts as promised.
+        Assert.Equal(0.007m, (generous with { ReceiveBtc = 0.007m }).PendingBtc);
+        // Orders saved before the market price was kept count as before.
+        Assert.Equal(0.01m, (generous with { MarketRate = null }).PendingBtc);
+    }
+
+    [Fact]
+    public async Task KeepsTheMarketPriceAcrossARestart()
+    {
+        List<PersistedPegasusSwap>? saved = null;
+        var (service, _) = Create(market: 0.0035m);
+        service.WriteSwaps = (_, _, swaps) =>
+        {
+            saved = swaps;
+            return Task.CompletedTask;
+        };
+        await Ready(service, Config(), 0.01m);
+        Assert.Equal("0.0035", Assert.Single(saved!).MarketRate);
+
+        var pending = new FakePending();
+        var (restarted, fake) = Create(pending: pending, market: null);
+        restarted.Restore("inv1", "store1", Monero.PaymentMethodId, Config(), saved!);
+        fake.Created.Add(new JObject { ["depositAmount"] = saved![0].Amount, ["receiveAddress"] = BtcAddress });
+        fake.Status = PegasusStatus.Confirmation;
+        await restarted.FollowAll(CancellationToken.None);
+        Assert.Equal(PegasusSwapService.WorthAtMarket(decimal.Parse(saved[0].Amount, System.Globalization.CultureInfo.InvariantCulture), 0.0035m),
+            Assert.Single(pending.Added).Btc);
     }
 
     async Task<PegasusSwapStatus> Ready(PegasusSwapService service, SwapToBtcPaymentMethodConfig config, decimal btcDue, string invoiceId = "inv1")
