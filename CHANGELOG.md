@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.13.6
+
+- **NEAR Intents wallet payments pick up the invoice's saved deposits first**, as the exchange-deposit checkout does since 0.13.5 *(changes which deposit address is shown)*. Before, pressing Pay right after a restart (before the saved deposits were picked up) made a new deposit, and saving it replaced the invoice's saved list: earlier deposits were no longer followed, and one made minutes before was not reused. Funds were never at risk (every deposit pays the invoice's own BTC address), but a payment could go unlogged. Found by Baron Laszlo's secondary audit.
+  - Saving an invoice's deposits now keeps every deposit already saved on it, even one not in memory.
+  - An invoice whose saved deposits cannot be read gets no new wallet deposit until they can.
+  - A reported wallet transaction is matched against the invoice's saved deposits too.
+  - Each deposit's creation time is now saved with it, so pressing Pay again within five minutes after a restart reuses the same deposit. Deposits saved by earlier versions have no time and are not reused (a new one is made, as before).
+
 ## 0.13.5
 
 Fixes from Baron Laszlo's code audit (December 2026).

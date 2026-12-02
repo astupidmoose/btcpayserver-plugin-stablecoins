@@ -72,6 +72,9 @@ public class UISwapCheckoutController(
         if (deposit is not null)
         {
             // Paid through NEAR Intents: only a deposit made for this invoice, and its tracker (not LI.FI's) follows it.
+            // Its saved deposits first, so one made before a restart is still recognised.
+            var store = await storeRepository.FindStore(invoice.StoreId);
+            RestoreSaved(invoice, pmi, chain, store?.GetPaymentMethodConfig<SwapToBtcPaymentMethodConfig>(pmi, handlers) ?? new SwapToBtcPaymentMethodConfig());
             if (txHash is null || !IsWalletAddress(deposit) || !intents.HasWalletDeposit(invoiceId, deposit))
                 return BadRequest(new { error = "That is not a deposit of this invoice." });
             await Note(invoiceId, $"tx:{txHash}",
@@ -197,8 +200,29 @@ public class UISwapCheckoutController(
         // Only a chain this store accepts: the network picker offers no other, and a caller must not reach one the store turned off.
         if (!SwapToBtcCheckoutModelExtension.Accepts(store, store.GetStoreBlob(), chain, paidFrom))
             return null;
+        // The invoice's saved deposits first, as the checkout does: a deposit made before a restart is reused, and saving a new
+        // one keeps them. Unreadable ones hold back any new deposit for this invoice.
+        if (!RestoreSaved(invoice, pmi, chain, config))
+            return null;
         return new WalletContext(pmi, invoice.StoreId, config, paidFrom, body.Token!.Trim(), body.Decimals.Value, body.FromAddress!.Trim(),
             btcAddress, due, invoice.ExpirationTime);
+    }
+
+    /// <summary>Adds the NEAR Intents quotes saved on the invoice to what is followed. False (and held back) when they can't be read.</summary>
+    bool RestoreSaved(InvoiceEntity invoice, PaymentMethodId pmi, SwapSourceChain chain, SwapToBtcPaymentMethodConfig config)
+    {
+        try
+        {
+            if (invoice.GetPaymentPrompt(pmi)?.Details is { } details && handlers[pmi] is SwapToBtcPaymentMethodHandler handler &&
+                handler.ParsePaymentPromptDetails(details).IntentsQuotes is { Count: > 0 } saved)
+                intents.RestoreInvoice(invoice.Id, invoice.StoreId, chain, config, saved);
+            return true;
+        }
+        catch (Exception)
+        {
+            intents.HoldBack(invoice.Id);
+            return false;
+        }
     }
 
     public class NetworkChoice
