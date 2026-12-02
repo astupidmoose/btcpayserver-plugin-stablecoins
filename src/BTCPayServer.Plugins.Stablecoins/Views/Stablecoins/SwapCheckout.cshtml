@@ -194,7 +194,10 @@
             },
             mounted () { this.render(); },
             beforeDestroy () {
+                // A panel still loading must not be mounted afterwards: render() checks this key once it has loaded.
+                this.mounted = null;
                 if (this.panel && this.$refs.panel) this.panel.unmount(this.$refs.panel);
+                this.panel = null;
             },
             methods: {
                 useNetwork (network) {

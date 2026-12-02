@@ -64,7 +64,7 @@ public class UISwapCheckoutController(
         if (!notes.AllowCaller(HttpContext.Connection.RemoteIpAddress?.ToString()))
             return StatusCode(429, new { error = "Too many requests." });
         var invoice = await invoiceRepository.GetInvoice(invoiceId);
-        if (invoice?.GetPaymentPrompt(pmi) is not { Activated: true, Destination: { } btcAddress })
+        if (invoice?.GetPaymentPrompt(pmi) is not { Activated: true, Destination: { } btcAddress } || !TakesReports(invoice, DateTimeOffset.UtcNow))
             return NotFound();
         // The customer may have switched to another network in the checkout ("Pay from another network").
         var paidFrom = SwapSourceChain.FindLifi(body!.ChainId) ?? chain;
@@ -90,6 +90,16 @@ public class UISwapCheckoutController(
             await verifier.Report(invoiceId, pmi, paidFrom, txHash, btcAddress);
         return Json(new { ok = true });
     }
+
+    /// <summary>How long after an invoice expired a customer's transaction is still taken: a swap signed just before can land after.</summary>
+    public static readonly TimeSpan ReportsAfterExpiry = TimeSpan.FromHours(2);
+
+    /// <summary>
+    /// Whether a customer may still report a transaction on <paramref name="invoice"/>: while it is open or being paid, and for
+    /// <see cref="ReportsAfterExpiry"/> after it expired. Old invoice ids cannot fill the checker's queue.
+    /// </summary>
+    public static bool TakesReports(InvoiceEntity invoice, DateTimeOffset now) =>
+        invoice.Status is InvoiceStatus.New or InvoiceStatus.Processing || now < invoice.ExpirationTime + ReportsAfterExpiry;
 
     /// <summary>The token the customer picked in the wallet panel, as LI.FI names it, and their wallet.</summary>
     public class WalletPayment
@@ -183,6 +193,9 @@ public class UISwapCheckoutController(
             return null;
         var store = await storeRepository.FindStore(invoice.StoreId);
         if (store?.GetPaymentMethodConfig<SwapToBtcPaymentMethodConfig>(pmi, handlers) is not { IntentsForWallets: true, Disabled: false } config)
+            return null;
+        // Only a chain this store accepts: the network picker offers no other, and a caller must not reach one the store turned off.
+        if (!SwapToBtcCheckoutModelExtension.Accepts(store, store.GetStoreBlob(), chain, paidFrom))
             return null;
         return new WalletContext(pmi, invoice.StoreId, config, paidFrom, body.Token!.Trim(), body.Decimals.Value, body.FromAddress!.Trim(),
             btcAddress, due, invoice.ExpirationTime);

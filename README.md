@@ -68,7 +68,7 @@ Pasting whatever the customer sends you (their wallet, a transaction hash, the a
 - NEAR Intents: 1Click API key, refund addresses (EVM, Solana, Tron), price tolerance (default 50 bps). The 1Click key stays on the server.
 - Pegasus Swap: public and secret API keys, and an XMR refund address (checked as a Monero mainnet address). The keys stay on the server. If the store also has BTCPay's own Monero payment method, turn it off so customers see one Monero option.
 
-API keys are shown on the settings page only to people who can change the store settings (hidden until revealed). They are kept only in the plugin's own store setting, never in the payment method settings that BTCPay's API returns.
+The NEAR Intents key and the Pegasus Swap secret are saved encrypted with BTCPay's data-protection key ring, and are never shown again: the settings page only says a key is saved (leave the field empty to keep it, tick Remove to delete it). A database restored on another server cannot decrypt them, so enter them again there. The LI.FI key and the Pegasus Swap public key are not secret and are shown to people who can change the store settings. All keys are kept only in the plugin's own store setting, never in the payment method settings that BTCPay's API returns, and the API refuses a payment method config that carries one.
 - Amount buffer: extra BTC asked from the customer (default 0). Leave it at 0 and set the store's payment tolerance to about 1% to absorb small shortfalls yourself.
 
 Also set a longer invoice expiry (for example 60 minutes): swaps to BTC usually take several minutes.

@@ -576,7 +576,9 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
             if (string.IsNullOrEmpty(tx.OrderNumber) || string.IsNullOrEmpty(tx.DepositAddress))
                 throw new PegasusException(null, "The swap has no order number or deposit address");
             // Only a mainnet Monero address is ever shown: anything else could never be paid, or would lose the XMR.
-            if (!AddressChecks.IsMoneroAddress(tx.DepositAddress.Trim()))
+            // The address checked is the one shown and saved: no stray whitespace from the API reaches the customer's wallet.
+            var depositAddress = tx.DepositAddress.Trim();
+            if (!AddressChecks.IsMoneroAddress(depositAddress))
                 throw new PegasusException(null, $"Pegasus Swap order {tx.OrderNumber} gave a deposit address that is not a mainnet Monero address");
             // Its BTC amount must be stated and cover what is due: an order whose payout is unknown is never shown.
             if (tx.ReceiveAmount is not > 0m)
@@ -591,7 +593,7 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
             if (amount < floor)
                 throw new PegasusException(null, $"Pegasus Swap order {tx.OrderNumber} asks {amount} XMR, less than the {floor} XMR that covers {btc} BTC at the market price");
             var now = Now();
-            var payment = new PegasusPayment(tx.OrderNumber, tx.DepositAddress, tx.DepositMemo, amount, target, tx.Status ?? PegasusStatus.New, now, now, tx.ReceiveAmount, due);
+            var payment = new PegasusPayment(tx.OrderNumber, depositAddress, tx.DepositMemo, amount, target, tx.Status ?? PegasusStatus.New, now, now, tx.ReceiveAmount, due);
             // Hidden until it is saved on the invoice (below): the checkout shows its address only then.
             var created = new Swap { Payment = payment, Unpersisted = true, PendingChecked = true };
             lock (entry)

@@ -25,8 +25,13 @@ public class SwapToBtcPaymentMethodConfig
     /// <summary>Optional WalletConnect (Reown) project id, which enables mobile wallets on EVM chains.</summary>
     public string? WalletConnectProjectId { get; set; }
 
-    /// <summary>NEAR Intents 1Click API key (a JWT). Stays on the server, in the store setting only, like <see cref="ApiKey"/>.</summary>
+    /// <summary>
+    /// NEAR Intents 1Click API key (a JWT), in plain text. Only read from settings saved before 0.13.5 (and set by tests):
+    /// the settings page saves it encrypted, in <see cref="ProtectedIntentsApiKey"/>.
+    /// </summary>
     public string? IntentsApiKey { get; set; }
+    /// <summary>The NEAR Intents API key, encrypted (<see cref="SecretProtector"/>). In the store setting only.</summary>
+    public string? ProtectedIntentsApiKey { get; set; }
     /// <summary>
     /// Where NEAR Intents returns a stablecoin payment it could not swap (too little sent, sent too late), and any excess.
     /// One per address family; a network is offered only when its family has one.
@@ -46,7 +51,10 @@ public class SwapToBtcPaymentMethodConfig
     public string[] ExchangeOptions { get; set; } = [];
     /// <summary>Pegasus Swap partner API keys, for Monero. Stay on the server, in the store setting only, like <see cref="ApiKey"/>.</summary>
     public string? PegasusPublicKey { get; set; }
+    /// <summary>The Pegasus Swap secret in plain text: only read from settings saved before 0.13.5 (and set by tests).</summary>
     public string? PegasusSecret { get; set; }
+    /// <summary>The Pegasus Swap secret, encrypted (<see cref="SecretProtector"/>). In the store setting only.</summary>
+    public string? ProtectedPegasusSecret { get; set; }
     /// <summary>The store's own XMR address, where Pegasus Swap returns a Monero payment it could not swap.</summary>
     public string? RefundMonero { get; set; }
 

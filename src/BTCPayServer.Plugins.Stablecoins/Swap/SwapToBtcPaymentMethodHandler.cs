@@ -38,7 +38,8 @@ public class SwapToBtcPaymentMethodHandler(
 
     class Prepare
     {
-        public required Task<KeyPathInformation> ReserveAddress;
+        /// <summary>Reserves the invoice's BTC address: called only once the method is known to be offered.</summary>
+        public required Func<Task<KeyPathInformation>> ReserveAddress;
         public required DerivationStrategyBase AccountDerivation;
     }
 
@@ -56,7 +57,9 @@ public class SwapToBtcPaymentMethodHandler(
         context.State = new Prepare
         {
             AccountDerivation = settings.AccountDerivation,
-            ReserveAddress = walletProvider.GetWallet(Network).ReserveAddressAsync(context.Store.Id, settings.AccountDerivation,
+            // Not reserved yet: an invoice that turns out not to offer this method (dust, Monero outside Pegasus Swap's limits...)
+            // must not use up an address of the store's wallet.
+            ReserveAddress = () => walletProvider.GetWallet(Network).ReserveAddressAsync(context.Store.Id, settings.AccountDerivation,
                 $"{(chain.Provider == SwapProvider.Lifi ? "lifi" : "swap")}-{chain.Code.ToLowerInvariant()}")
         };
         return Task.CompletedTask;
@@ -93,7 +96,7 @@ public class SwapToBtcPaymentMethodHandler(
                 throw new PaymentMethodUnavailableException(reason);
         }
 
-        var reserved = await prepare.ReserveAddress;
+        var reserved = await prepare.ReserveAddress();
         prompt.Destination = reserved.Address.ToString();
         // The customer pays the source chain's gas and the bridge fees inside the swap.
         prompt.PaymentMethodFee = 0m;
@@ -145,13 +148,22 @@ public class SwapToBtcPaymentMethodHandler(
             validationContext.ModelState.AddModelError("config", "Invalid configuration");
         else
         {
-            // BTCPay's API returns payment method configs: keys belong in the plugin's own settings page.
-            if (!string.IsNullOrEmpty(config.PegasusPublicKey) || !string.IsNullOrEmpty(config.PegasusSecret))
-                validationContext.ModelState.AddModelError(nameof(config.PegasusSecret), "Set the Pegasus Swap keys on the plugin's settings page, not in the payment method config.");
-            foreach (var error in Validate(config))
+            foreach (var error in KeysInConfig(config).Concat(Validate(config)))
                 validationContext.ModelState.AddModelError(error.Field, error.Message);
         }
         return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Server-only keys sent in a payment method config. BTCPay's API returns payment method configs to store API clients:
+    /// these keys belong on the plugin's own settings page, and are refused here.
+    /// </summary>
+    public static IEnumerable<(string Field, string Message)> KeysInConfig(SwapToBtcPaymentMethodConfig config)
+    {
+        if (!string.IsNullOrEmpty(config.PegasusPublicKey) || !string.IsNullOrEmpty(config.PegasusSecret) || !string.IsNullOrEmpty(config.ProtectedPegasusSecret))
+            yield return (nameof(config.PegasusSecret), "Set the Pegasus Swap keys on the plugin's settings page, not in the payment method config.");
+        if (!string.IsNullOrEmpty(config.IntentsApiKey) || !string.IsNullOrEmpty(config.ProtectedIntentsApiKey))
+            yield return (nameof(config.IntentsApiKey), "Set the NEAR Intents API key on the plugin's settings page, not in the payment method config.");
     }
 
     public static IEnumerable<(string Field, string Message)> Validate(SwapToBtcPaymentMethodConfig config)

@@ -40,9 +40,39 @@ public static class AddressChecks
         return result.ToString();
     }
 
-    public static bool IsSolanaAddress(string value) => IsBase58(value, 32, 44);
+    /// <summary>Base58 of a 32-byte public key (32 to 44 characters).</summary>
+    public static bool IsSolanaAddress(string value) =>
+        IsBase58(value, 32, 44) && Base58Decode(value) is { Length: 32 };
 
-    public static bool IsTronAddress(string value) => value.StartsWith('T') && IsBase58(value, 34, 34);
+    /// <summary>
+    /// A mainnet Tron address: Base58Check of 0x41 and a 20-byte account, whose checksum (the first 4 bytes of a double
+    /// SHA-256) matches, so a mistyped character is caught.
+    /// </summary>
+    public static bool IsTronAddress(string value)
+    {
+        if (!value.StartsWith('T') || !IsBase58(value, 34, 34) || Base58Decode(value) is not { Length: 25 } data || data[0] != 0x41)
+            return false;
+        var hash = System.Security.Cryptography.SHA256.HashData(System.Security.Cryptography.SHA256.HashData(data.AsSpan(0, 21)));
+        return hash.AsSpan(0, 4).SequenceEqual(data.AsSpan(21));
+    }
+
+    /// <summary>Bitcoin-style base58 (each leading '1' is a zero byte). Null when a character is not base58.</summary>
+    static byte[]? Base58Decode(string value)
+    {
+        System.Numerics.BigInteger number = 0;
+        foreach (var c in value)
+        {
+            var digit = Base58.IndexOf(c);
+            if (digit < 0)
+                return null;
+            number = number * 58 + digit;
+        }
+        var zeros = value.TakeWhile(c => c == '1').Count();
+        var body = number.IsZero ? [] : number.ToByteArray(isUnsigned: true, isBigEndian: true);
+        var result = new byte[zeros + body.Length];
+        body.CopyTo(result, zeros);
+        return result;
+    }
 
     /// <summary>
     /// A mainnet Monero address: standard or subaddress (95 characters, starting with 4 or 8) or integrated (106, starting with 4),

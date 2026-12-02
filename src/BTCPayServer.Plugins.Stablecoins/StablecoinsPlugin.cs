@@ -33,13 +33,14 @@ public class StablecoinsPlugin : BaseBTCPayServerPlugin
         var pluginServices = (PluginServiceCollection)services;
         var networkType = pluginServices.BootstrapServices.GetRequiredService<NBXplorerNetworkProvider>().NetworkType;
 
-        services.AddHttpClient(Intents.OneClickClient.HttpClientName);
+        AddApiClient(services, Intents.OneClickClient.HttpClientName);
         services.AddSingleton(provider => new Intents.OneClickClient(
             provider.GetRequiredService<System.Net.Http.IHttpClientFactory>().CreateClient(Intents.OneClickClient.HttpClientName)));
+        services.AddSingleton<SecretProtector>();
         services.AddSingleton<SwapSecrets>();
         services.AddSingleton<Intents.IntentsDepositService>();
         services.AddHostedService<Intents.IntentsTracker>();
-        services.AddHttpClient(LifiStatusClient.HttpClientName);
+        AddApiClient(services, LifiStatusClient.HttpClientName);
         services.AddSingleton(provider => new LifiStatusClient(
             provider.GetRequiredService<System.Net.Http.IHttpClientFactory>().CreateClient(LifiStatusClient.HttpClientName)));
         services.AddSingleton<SourceVerifier>();
@@ -47,7 +48,7 @@ public class StablecoinsPlugin : BaseBTCPayServerPlugin
         // Once after an update: earlier failed or refunded swaps, and wallets in their checksummed spelling, become searchable.
         services.AddHostedService<FailedSwapBackfill>();
         services.AddSingleton<Controllers.CheckoutNotes>();
-        services.AddHttpClient(Pegasus.PegasusClient.HttpClientName);
+        AddApiClient(services, Pegasus.PegasusClient.HttpClientName);
         services.AddSingleton(provider => new Pegasus.PegasusClient(
             provider.GetRequiredService<System.Net.Http.IHttpClientFactory>().CreateClient(Pegasus.PegasusClient.HttpClientName)));
         services.AddSingleton<Pegasus.IPendingPayments, Pegasus.PendingPayments>();
@@ -68,6 +69,7 @@ public class StablecoinsPlugin : BaseBTCPayServerPlugin
             services.AddTransactionLinkProvider(source.PaymentMethodId, new DefaultTransactionLinkProvider(btcTxLink));
         }
         services.AddStartupTask<LegacyIdMigration>();
+        services.AddStartupTask<KeyEncryptionMigration>();
         services.AddSingleton<SwapToBtcListener>();
         services.AddHostedService(p => p.GetRequiredService<SwapToBtcListener>());
 
@@ -76,6 +78,20 @@ public class StablecoinsPlugin : BaseBTCPayServerPlugin
         services.AddUIExtension("checkout-end", $"{ViewsDirectory}/SwapCheckout.cshtml");
         services.AddUIExtension("checkout-end", $"{ViewsDirectory}/MoneroCheckout.cshtml");
     }
+
+    /// <summary>How long one call to an exchange or swap API may take before it is given up (and retried later).</summary>
+    public static readonly System.TimeSpan ApiTimeout = System.TimeSpan.FromSeconds(30);
+    /// <summary>
+    /// Connections are renewed this often. Each API client is a singleton holding one HttpClient for the life of the server,
+    /// so without this it would keep its first connections (and the addresses DNS gave then) forever.
+    /// </summary>
+    public static readonly System.TimeSpan ConnectionLifetime = System.TimeSpan.FromMinutes(5);
+
+    /// <summary>A named HttpClient for an exchange or swap API: a bounded wait per call, and connections renewed regularly.</summary>
+    public static IHttpClientBuilder AddApiClient(IServiceCollection services, string name) =>
+        services.AddHttpClient(name)
+            .ConfigureHttpClient(c => c.Timeout = ApiTimeout)
+            .ConfigurePrimaryHttpMessageHandler(() => new System.Net.Http.SocketsHttpHandler { PooledConnectionLifetime = ConnectionLifetime });
 
     static SwapToBtcPaymentMethodHandler Handler(System.IServiceProvider provider, SwapSourceChain source) =>
         provider.GetServices<SwapToBtcPaymentMethodHandler>().Single(h => h.Chain == source);

@@ -70,7 +70,7 @@ public class IntentsWalletTests
                 if (body["dry"]!.Value<bool>() == false)
                 {
                     _deposits++;
-                    quote["depositAddress"] = body["originAsset"]!.ToString().StartsWith("nep141:sol") ? $"Dep{_deposits}osit11111111111111111111111111111111" : $"0x{_deposits:x40}";
+                    quote["depositAddress"] = body["originAsset"]!.ToString().StartsWith("nep141:sol") ? $"Dep{_deposits}osit111111111111111111111111111111111111" : $"0x{_deposits:x40}";
                     if (Memo is not null)
                         quote["depositMemo"] = Memo;
                 }
@@ -182,7 +182,7 @@ public class IntentsWalletTests
         var (service, fake, saved) = Create();
         var deposit = await Deposit(service);
 
-        Assert.Equal("Dep1osit11111111111111111111111111111111", deposit.Address);
+        Assert.Equal("Dep1osit111111111111111111111111111111111111", deposit.Address);
         Assert.Equal(new BigInteger(202_000), deposit.AmountIn);
         var request = Assert.Single(fake.Quotes);
         Assert.False(request["dry"]!.Value<bool>());
@@ -268,13 +268,13 @@ public class IntentsWalletTests
         var (service, fake, _) = Create();
         service.WriteQuotes = (_, _, _) => throw new InvalidOperationException("database unavailable");
         await Assert.ThrowsAsync<IntentsWalletException>(() => Deposit(service));
-        Assert.False(service.HasWalletDeposit("inv1", "Dep1osit11111111111111111111111111111111"));
+        Assert.False(service.HasWalletDeposit("inv1", "Dep1osit111111111111111111111111111111111111"));
 
         // Once saving works, a new deposit is made and handed out.
         var saved = new List<List<PersistedQuote>>();
         service.WriteQuotes = (_, _, quotes) => { saved.Add(quotes); return Task.CompletedTask; };
         var deposit = await Deposit(service);
-        Assert.Equal("Dep2osit11111111111111111111111111111111", deposit.Address);
+        Assert.Equal("Dep2osit111111111111111111111111111111111111", deposit.Address);
         Assert.Single(Assert.Single(saved));
     }
 
@@ -308,14 +308,14 @@ public class IntentsWalletTests
             new PersistedQuote
             {
                 Option = IntentsDepositService.WalletOption, AssetId = "nep141:sol-usdc", Symbol = "USDC", RefundTo = SolWallet, PaidFrom = "SOLANA",
-                Network = "sol", Address = "Dep9osit11111111111111111111111111111111", AmountUnits = "202000", Decimals = 6, TargetSats = 101_000,
+                Network = "sol", Address = "Dep9osit111111111111111111111111111111111111", AmountUnits = "202000", Decimals = 6, TargetSats = 101_000,
                 Deadline = DateTimeOffset.UtcNow.AddHours(1)
             },
             // Saved by the exchange buttons: not a wallet payment.
-            new PersistedQuote { Option = "USDC", Network = "sol", Address = "Exch1111111111111111111111111111111111", AmountUnits = "1", Decimals = 6 }
+            new PersistedQuote { Option = "USDC", Network = "sol", Address = "Exch1111111111111111111111111111111111111111", AmountUnits = "1", Decimals = 6 }
         ]);
-        Assert.True(service.HasWalletDeposit("inv1", "Dep9osit11111111111111111111111111111111"));
-        Assert.False(service.HasWalletDeposit("inv1", "Exch1111111111111111111111111111111111"));
+        Assert.True(service.HasWalletDeposit("inv1", "Dep9osit111111111111111111111111111111111111"));
+        Assert.False(service.HasWalletDeposit("inv1", "Exch1111111111111111111111111111111111111111"));
 
         fake.Status = "SUCCESS";
         await service.FollowAll(CancellationToken.None);

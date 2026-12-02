@@ -22,6 +22,8 @@ public class IntentsDepositServiceTests
         public string? Authorization { get; private set; }
         public decimal? MinimumUsd { get; set; }
         public int StatusCalls;
+        /// <summary>The deposit address every quote gives, instead of a new valid one each time.</summary>
+        public string? DepositAddress { get; set; }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -55,7 +57,7 @@ public class IntentsDepositServiceTests
                     ["signature"] = "sig",
                     ["quote"] = new JObject
                     {
-                        ["depositAddress"] = "0xdeposit" + Quotes.Count,
+                        ["depositAddress"] = DepositAddress ?? Deposit(Quotes.Count),
                         ["amountIn"] = amountIn.ToString(),
                         ["amountOut"] = (amountOutOverride ?? sats).ToString(),
                         ["deadline"] = body["deadline"],
@@ -71,12 +73,18 @@ public class IntentsDepositServiceTests
         }
     }
 
-    static (IntentsDepositService Service, FakeOneClick Fake) Create(FakeOneClick? fake = null)
+    /// <summary>The EVM deposit address of the fake's n-th quote.</summary>
+    static string Deposit(int n) => $"0x{n:x40}";
+
+    static (IntentsDepositService Service, FakeOneClick Fake) Create(FakeOneClick? fake = null) => Create(fake, new List<List<PersistedQuote>>());
+
+    static (IntentsDepositService Service, FakeOneClick Fake) Create(FakeOneClick? fake, List<List<PersistedQuote>> saved)
     {
         fake ??= new FakeOneClick();
         var service = new IntentsDepositService(new OneClickClient(new HttpClient(fake)), null!, NullLogger<IntentsDepositService>.Instance)
         {
-            BaseUrl = new Uri("https://oneclick.example.com")
+            BaseUrl = new Uri("https://oneclick.example.com"),
+            WriteQuotes = (_, _, quotes) => { saved.Add(quotes); return Task.CompletedTask; }
         };
         return (service, fake);
     }
@@ -115,7 +123,7 @@ public class IntentsDepositServiceTests
         var status = await Settle(service);
 
         Assert.Equal(IntentsState.Ready, status.State);
-        Assert.Equal("0xdeposit1", status.Payment!.Address);
+        Assert.Equal(Deposit(1), status.Payment!.Address);
         Assert.Equal(60.3m, status.Payment.Amount);
         var quote = fake.Quotes.Single();
         Assert.Equal("EXACT_OUTPUT", quote["swapType"]!.ToString());
@@ -192,7 +200,7 @@ public class IntentsDepositServiceTests
         service.Now = () => DateTimeOffset.UtcNow.AddMinutes(1);
         var status = await Settle(service, "inv5");
         Assert.Equal(IntentsState.Received, status.State);
-        Assert.Equal("0xdeposit1", status.Payment!.Address);
+        Assert.Equal(Deposit(1), status.Payment!.Address);
     }
 
     [Fact]
@@ -203,7 +211,7 @@ public class IntentsDepositServiceTests
         await Settle(service, "inv7");
         // A partial payment changes what is due: a new quote, and the first one is still followed.
         var second = await Settle(service, "inv7", btcDue: 0.0005m);
-        Assert.Equal("0xdeposit2", second.Payment!.Address);
+        Assert.Equal(Deposit(2), second.Payment!.Address);
         fake.Status = "SUCCESS";
         var statusCalls = fake.StatusCalls;
         service.Now = () => DateTimeOffset.UtcNow.AddMinutes(1);
@@ -224,5 +232,119 @@ public class IntentsDepositServiceTests
         Assert.Equal(60.3m, status.Payment.Amount);
         Assert.Equal(new BigInteger(1), BigInteger.Parse("1"));
         Assert.Equal(0.00000001m, IntentsDepositService.ToDecimal(BigInteger.One, 18));
+    }
+
+    [Theory]
+    [InlineData("not-an-address")]
+    [InlineData("TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t")]
+    [InlineData("0x00000000000000000000000000000000000000zz")]
+    public async Task NeverShowsADepositAddressOfAnotherNetwork(string address)
+    {
+        var saved = new List<List<PersistedQuote>>();
+        var (service, fake) = Create(new FakeOneClick { DepositAddress = address }, saved);
+        var status = await Settle(service, "inv10");
+        Assert.Equal(IntentsState.Failed, status.State);
+        Assert.Null(status.Payment);
+        Assert.Empty(saved);
+    }
+
+    [Fact]
+    public async Task ShowsANewDepositOnlyOnceItIsSavedAndSavesThatSameOneAgain()
+    {
+        var fake = new FakeOneClick();
+        var saved = new List<List<PersistedQuote>>();
+        var failing = true;
+        var service = new IntentsDepositService(new OneClickClient(new HttpClient(fake)), null!, NullLogger<IntentsDepositService>.Instance)
+        {
+            BaseUrl = new Uri("https://oneclick.example.com"),
+            WriteQuotes = (_, _, quotes) =>
+            {
+                if (failing)
+                    throw new InvalidOperationException("database unavailable");
+                saved.Add(quotes);
+                return Task.CompletedTask;
+            }
+        };
+        var now = DateTimeOffset.UtcNow;
+        service.Now = () => now;
+
+        // The quote was made, but could not be saved: its address is not shown.
+        var status = await Settle(service, "inv11");
+        Assert.Equal(IntentsState.Preparing, status.State);
+        Assert.Null(status.Payment);
+        Assert.Single(fake.Quotes);
+
+        // Once saving works again, that same quote is saved and shown; no other is asked for.
+        failing = false;
+        now = now.AddSeconds(10);
+        status = await Settle(service, "inv11");
+        Assert.Equal(IntentsState.Ready, status.State);
+        Assert.Equal(Deposit(1), status.Payment!.Address);
+        Assert.Single(fake.Quotes);
+        Assert.Equal(Deposit(1), saved.Last().Single().Address);
+    }
+
+    [Fact]
+    public async Task TheCheckoutShowsTheSavedDepositInsteadOfMakingAnother()
+    {
+        var saved = new List<List<PersistedQuote>>();
+        var (first, _) = Create(null, saved);
+        Assert.Equal(Deposit(1), (await Settle(first, "inv12")).Payment!.Address);
+
+        // After a restart that did not pick the invoice up (or 12 idle hours), the checkout restores it from the invoice first.
+        var (second, fake) = Create();
+        second.RestoreInvoice("inv12", "store", SwapSourceChain.Find(Pmi)!, Config(), saved.Last());
+        var status = await Settle(second, "inv12");
+        Assert.Equal(IntentsState.Ready, status.State);
+        Assert.Equal(Deposit(1), status.Payment!.Address);
+        Assert.Empty(fake.Quotes);
+    }
+
+    [Fact]
+    public async Task NoNewDepositWhileTheSavedOnesCannotBeRead()
+    {
+        var (service, fake) = Create();
+        var unreadable = new List<PersistedQuote>
+        {
+            new() { Option = "USDC", Network = "pol", Address = Deposit(7), AmountUnits = "not a number", Decimals = 6, TargetSats = 100_000 }
+        };
+        Assert.ThrowsAny<Exception>(() => service.RestoreInvoice("inv13", "store", SwapSourceChain.Find(Pmi)!, Config(), unreadable));
+        var status = await Settle(service, "inv13");
+        Assert.Equal(IntentsState.Preparing, status.State);
+        Assert.Empty(fake.Quotes);
+    }
+
+    [Fact]
+    public async Task ResumingReportsFailureSoItIsTriedAgain()
+    {
+        // The invoice list cannot be read (here: no database at all): the tracker must try again, not give up.
+        var (service, _) = Create();
+        Assert.False(await service.Restore(null!, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task UsesOnlyTheKeyFromTheStoreSettingNotOneInThePaymentMethodConfig()
+    {
+        var secrets = new SwapSecrets(null!, new SecretProtector(new Microsoft.AspNetCore.DataProtection.EphemeralDataProtectionProvider()));
+        secrets.Set("store", new SwapToBtcPaymentMethodConfig());
+        var fake = new FakeOneClick();
+        var service = new IntentsDepositService(new OneClickClient(new HttpClient(fake)), null!, NullLogger<IntentsDepositService>.Instance, secrets)
+        {
+            BaseUrl = new Uri("https://oneclick.example.com"),
+            WriteQuotes = (_, _, _) => Task.CompletedTask
+        };
+        // Config() carries a key, as a payment method config sent through BTCPay's API could: it is not used.
+        await Settle(service, "inv14");
+        Assert.Null(fake.Authorization);
+    }
+
+    [Fact]
+    public async Task NoNewDepositWhenTheCheckoutCannotReadTheInvoicesRecord()
+    {
+        var (service, fake) = Create();
+        service.HoldBack("inv15");
+        var status = await Settle(service, "inv15");
+        Assert.Equal(IntentsState.Preparing, status.State);
+        Assert.Empty(fake.Quotes);
     }
 }

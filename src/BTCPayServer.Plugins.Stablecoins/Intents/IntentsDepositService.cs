@@ -80,6 +80,7 @@ public class IntentsDepositService(OneClickClient client, InvoiceRepository invo
 {
     static readonly TimeSpan RecheckEvery = TimeSpan.FromSeconds(20);
     static readonly TimeSpan RetryFailedAfter = TimeSpan.FromSeconds(30);
+    static readonly TimeSpan RetrySaveAfter = TimeSpan.FromSeconds(5);
     static readonly TimeSpan TokensFor = TimeSpan.FromMinutes(15);
     /// <summary>A quote is followed this long past its deadline: NEAR Intents refunds late deposits, and the refund is worth logging.</summary>
     static readonly TimeSpan FollowAfterDeadline = TimeSpan.FromHours(2);
@@ -116,6 +117,11 @@ public class IntentsDepositService(OneClickClient client, InvoiceRepository invo
         public string? RefundTo;
         /// <summary>When this server made it; MinValue for one picked up after a restart.</summary>
         public DateTimeOffset Created = DateTimeOffset.MinValue;
+        /// <summary>Made but not saved on the invoice yet: never shown, since a restart would forget its address.</summary>
+        public bool Unpersisted;
+        /// <summary>The invoice log line and search terms of a new quote, written once it is saved.</summary>
+        public string? LogOnceSaved;
+        public string[] TermsOnceSaved = [];
     }
 
     class Entry
@@ -134,6 +140,8 @@ public class IntentsDepositService(OneClickClient client, InvoiceRepository invo
         public string? LoggedError;
         public Task? Running;
         public DateTimeOffset Touched;
+        /// <summary>When saving a new quote last failed; the next try waits <see cref="RetrySaveAfter"/>.</summary>
+        public DateTimeOffset SaveFailedAt;
         /// <summary>A payment from the customer's connected wallet, in <see cref="AssetId"/>.</summary>
         public bool Wallet;
         public string? AssetId;
@@ -145,6 +153,8 @@ public class IntentsDepositService(OneClickClient client, InvoiceRepository invo
     }
 
     readonly ConcurrentDictionary<string, Entry> _entries = new();
+    /// <summary>Invoices whose saved quotes could not be read: no new quote is made for them until they can.</summary>
+    readonly ConcurrentDictionary<string, byte> _unrestored = new();
     readonly ConcurrentDictionary<string, (DateTimeOffset At, List<OneClickToken> Tokens)> _tokens = new();
     /// <summary>
     /// Minimum swap NEAR Intents asked for on each network ("Temporary swap limits: minimum swap amount is $100"), in USD.
@@ -196,7 +206,8 @@ public class IntentsDepositService(OneClickClient client, InvoiceRepository invo
     Task<string?> ApiKey(Entry entry) => ApiKey(entry.StoreId, entry.Config);
 
     async Task<string?> ApiKey(string storeId, SwapToBtcPaymentMethodConfig config) =>
-        (secrets is null ? null : (await secrets.GetAsync(storeId)).IntentsApiKey) ?? config.IntentsApiKey;
+        // Only the plugin's own store setting: a key in a payment method config would be readable through BTCPay's API.
+        secrets is null ? config.IntentsApiKey : (await secrets.GetAsync(storeId)).IntentsApiKey;
 
     /// <summary>
     /// The deposit to show on the token checkout for <paramref name="option"/> on <paramref name="network"/>: quoted in the background
@@ -219,16 +230,23 @@ public class IntentsDepositService(OneClickClient client, InvoiceRepository invo
             entry.Touched = now;
             entry.Config = config;
             // A deposit on its way stays on screen even if the amount due changed meanwhile.
-            var shown = entry.Quotes.LastOrDefault(q => q.Payment.Status is "KNOWN_DEPOSIT_TX" or "PROCESSING" or "INCOMPLETE_DEPOSIT")
-                        ?? entry.Quotes.LastOrDefault(q => q.Payment.TargetSats == target && !Expired(q, now));
+            var shown = entry.Quotes.LastOrDefault(q => !q.Unpersisted && q.Payment.Status is "KNOWN_DEPOSIT_TX" or "PROCESSING" or "INCOMPLETE_DEPOSIT")
+                        ?? entry.Quotes.LastOrDefault(q => !q.Unpersisted && q.Payment.TargetSats == target && !Expired(q, now));
             if (shown is not null)
             {
                 if (!shown.Final && now - shown.Payment.CheckedAt > RecheckEvery && entry.Running is not { IsCompleted: false })
                     entry.Running = Task.Run(() => Recheck(entry, shown));
                 return StatusOf(network, shown.Payment);
             }
-            if (entry.Running is { IsCompleted: false })
+            if (entry.Running is { IsCompleted: false } || _unrestored.ContainsKey(invoiceId))
                 return new(IntentsState.Preparing, network, null, null);
+            // A quote made but not saved yet: save that same quote again rather than make another, and show nothing until it is.
+            if (entry.Quotes.Any(q => q.Unpersisted))
+            {
+                if (now - entry.SaveFailedAt > RetrySaveAfter)
+                    entry.Running = Task.Run(() => SaveNew(entry));
+                return new(IntentsState.Preparing, network, null, null);
+            }
             if (entry.Error is not null && entry.Target == target && now - entry.ErrorAt < RetryFailedAfter)
                 return new(IntentsState.Failed, network, null, entry.Error);
             if (entry.Quotes.Count >= MaxQuotesPerEntry)
@@ -491,6 +509,9 @@ public class IntentsDepositService(OneClickClient client, InvoiceRepository invo
             var quote = response.Quote;
             if (string.IsNullOrEmpty(quote.DepositAddress))
                 throw new OneClickException(null, "The quote has no deposit address");
+            // The customer sends to this address from an exchange: anything but an address of the network chosen is refused.
+            if (!IsAddressOf(network.Family, quote.DepositAddress))
+                throw new OneClickException(null, $"The deposit address {quote.DepositAddress} is not a {network.Name} address");
             if (!BigInteger.TryParse(quote.AmountIn, NumberStyles.None, CultureInfo.InvariantCulture, out var amountIn) || amountIn <= 0)
                 throw new OneClickException(null, $"The quote has no amount ({quote.AmountIn})");
             // An exact-output quote must still pay at least what is due to this invoice's address.
@@ -499,18 +520,24 @@ public class IntentsDepositService(OneClickClient client, InvoiceRepository invo
 
             var payment = new IntentsPayment(network.Code, ToDecimal(amountIn, origin.Decimals), amountIn, origin.Decimals, quote.DepositAddress,
                 quote.DepositMemo, quote.Deadline ?? deadline, target, quote.TimeEstimate, "PENDING_DEPOSIT", BigInteger.Zero, now);
+            var made = new Quote
+            {
+                Payment = payment,
+                Created = now,
+                // Shown only once saved on the invoice: an address a restart could forget is never paid.
+                Unpersisted = true,
+                LogOnceSaved = $"{chain.Ticker} on {network.Name}: send {payment.Amount} {chain.Ticker} to {payment.Address}" +
+                               (payment.Memo is null ? "" : $" with memo {payment.Memo}") +
+                               $". NEAR Intents quote {response.CorrelationId}: {amountOut} satoshis to {btcAddress}, deposit deadline " +
+                               $"{RefundDeadline(deadline, quote.Deadline):u} (what hasn't been swapped by then is refunded). " +
+                               $"Unswapped or excess {chain.Ticker} is refunded to {config.RefundAddress(network.Family)}. Quote signature: {response.Signature}. " +
+                               $"Track it: {TrackerUrl(payment.Address)}",
+                // Support can find the invoice by pasting the deposit address or the quote id into the invoice search.
+                TermsOnceSaved = [payment.Address, response.CorrelationId]
+            };
             lock (entry)
-                entry.Quotes.Add(new Quote { Payment = payment });
-            await Log(entry.InvoiceId,
-                $"{chain.Ticker} on {network.Name}: send {payment.Amount} {chain.Ticker} to {payment.Address}" +
-                (payment.Memo is null ? "" : $" with memo {payment.Memo}") +
-                $". NEAR Intents quote {response.CorrelationId}: {amountOut} satoshis to {btcAddress}, deposit deadline " +
-                $"{RefundDeadline(deadline, quote.Deadline):u} (what hasn't been swapped by then is refunded). " +
-                $"Unswapped or excess {chain.Ticker} is refunded to {config.RefundAddress(network.Family)}. Quote signature: {response.Signature}. " +
-                $"Track it: {TrackerUrl(payment.Address)}");
-            // Support can find the invoice by pasting the deposit address or the quote id into the invoice search.
-            await SearchTerms(entry.InvoiceId, payment.Address, response.CorrelationId);
-            await Save(entry);
+                entry.Quotes.Add(made);
+            await SaveNew(entry);
         }
         catch (Exception ex)
         {
@@ -532,6 +559,42 @@ public class IntentsDepositService(OneClickClient client, InvoiceRepository invo
             if (log)
                 await Log(entry.InvoiceId, $"Could not get a {chain.Ticker} on {network.Name} deposit address from NEAR Intents: {ex.Message}",
                     InvoiceEventData.EventSeverity.Warning);
+        }
+    }
+
+    /// <summary>
+    /// Saves the entry's new quotes on the invoice; once saved, they can be shown, and their log line and search terms are written.
+    /// On failure they stay hidden and the checkout tries again (the same quotes, never new ones).
+    /// </summary>
+    async Task SaveNew(Entry entry)
+    {
+        List<Quote> fresh;
+        lock (entry)
+            fresh = entry.Quotes.Where(q => q.Unpersisted).ToList();
+        if (fresh.Count == 0)
+            return;
+        if (!await Save(entry))
+        {
+            lock (entry)
+                entry.SaveFailedAt = Now();
+            return;
+        }
+        foreach (var quote in fresh)
+        {
+            string? log;
+            string[] terms;
+            lock (entry)
+            {
+                quote.Unpersisted = false;
+                log = quote.LogOnceSaved;
+                terms = quote.TermsOnceSaved;
+                quote.LogOnceSaved = null;
+                quote.TermsOnceSaved = [];
+            }
+            if (log is not null)
+                await Log(entry.InvoiceId, log);
+            if (terms.Length > 0)
+                await SearchTerms(entry.InvoiceId, terms);
         }
     }
 
@@ -591,9 +654,13 @@ public class IntentsDepositService(OneClickClient client, InvoiceRepository invo
         Forget(now);
     }
 
-    /// <summary>Picks up the quotes saved on invoices BTCPay still monitors (after a restart or an update).</summary>
-    public async Task Restore(StoreRepository storeRepository, CancellationToken cancellationToken)
+    /// <summary>
+    /// Picks up the quotes saved on invoices BTCPay still monitors (after a restart or an update).
+    /// False when some could not be listed or read: <see cref="IntentsTracker"/> calls it again until it succeeds.
+    /// </summary>
+    public async Task<bool> Restore(StoreRepository storeRepository, CancellationToken cancellationToken)
     {
+        var complete = true;
         foreach (var chain in SwapSourceChain.PaymentMethods.Where(c => c.Provider == SwapProvider.Lifi))
         {
             InvoiceEntity[] invoices;
@@ -603,50 +670,88 @@ public class IntentsDepositService(OneClickClient client, InvoiceRepository invo
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
-                logger.LogWarning(ex, "Could not list invoices to resume NEAR Intents deposits for {Chain}", chain.Name);
+                logger.LogWarning(ex, "Could not list invoices to resume NEAR Intents deposits for {Chain}; trying again shortly", chain.Name);
+                complete = false;
                 continue;
             }
             foreach (var invoice in invoices)
             {
-                if (invoice.GetPaymentPrompt(chain.PaymentMethodId)?.Details is not { } details)
-                    continue;
-                var saved = details.ToObject<SwapToBtcPromptDetails>(DetailsSerializer)?.IntentsQuotes;
-                if (saved is not { Count: > 0 })
-                    continue;
-                var config = await storeRepository.GetSettingAsync<SwapToBtcPaymentMethodConfig>(invoice.StoreId, Controllers.UISwapStoreController.StoreSettingName)
-                             ?? new SwapToBtcPaymentMethodConfig();
-                RestoreWallet(invoice.Id, invoice.StoreId, chain, config, saved);
-                foreach (var group in saved.Where(q => q.Option != WalletOption).GroupBy(q => (q.Option, q.Network)))
+                try
                 {
-                    if (SwapSourceChain.ExchangeOptions.FirstOrDefault(o => o.Code == group.Key.Option) is not { } option ||
-                        option.Networks.All(n => n.Code != group.Key.Network))
+                    if (invoice.GetPaymentPrompt(chain.PaymentMethodId)?.Details is not { } details)
                         continue;
-                    var entry = _entries.GetOrAdd(Key(invoice.Id, option, group.Key.Network), _ => new Entry
-                    {
-                        InvoiceId = invoice.Id, StoreId = invoice.StoreId, PaymentMethodId = chain.PaymentMethodId, Option = option, Network = group.Key.Network
-                    });
-                    lock (entry)
-                    {
-                        entry.Config = config;
-                        entry.Touched = Now();
-                        foreach (var q in group)
-                        {
-                            if (entry.Quotes.Any(e => e.Payment.Address == q.Address && e.Payment.Memo == q.Memo))
-                                continue;
-                            var quote = new Quote
-                            {
-                                Payment = new IntentsPayment(q.Network, ToDecimal(BigInteger.Parse(q.AmountUnits, CultureInfo.InvariantCulture), q.Decimals),
-                                    BigInteger.Parse(q.AmountUnits, CultureInfo.InvariantCulture), q.Decimals, q.Address, q.Memo, q.Deadline, q.TargetSats,
-                                    q.TimeEstimateSeconds, q.Status, BigInteger.Parse(q.DepositedUnits, CultureInfo.InvariantCulture), DateTimeOffset.MinValue)
-                            };
-                            foreach (var tx in q.LoggedTxs)
-                                quote.LoggedTxs.Add(tx);
-                            entry.Quotes.Add(quote);
-                        }
-                    }
+                    var saved = details.ToObject<SwapToBtcPromptDetails>(DetailsSerializer)?.IntentsQuotes;
+                    if (saved is not { Count: > 0 })
+                        continue;
+                    var config = await storeRepository.GetSettingAsync<SwapToBtcPaymentMethodConfig>(invoice.StoreId, Controllers.UISwapStoreController.StoreSettingName)
+                                 ?? new SwapToBtcPaymentMethodConfig();
+                    RestoreInvoice(invoice.Id, invoice.StoreId, chain, config, saved);
+                }
+                catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+                {
+                    // Only this invoice waits (no new quote for it); a record that can never be read holds up no other.
+                    logger.LogWarning(ex, "Could not resume the NEAR Intents deposits of invoice {InvoiceId}; trying again shortly", invoice.Id);
+                    _unrestored[invoice.Id] = 0;
+                    complete = false;
                 }
             }
         }
+        return complete;
+    }
+
+    /// <summary>The invoice's saved quotes could not be read: no new quote is made for it until <see cref="RestoreInvoice"/> succeeds.</summary>
+    public void HoldBack(string invoiceId) => _unrestored[invoiceId] = 0;
+
+    /// <summary>
+    /// Adds the quotes saved on one invoice (the exchange deposits and the wallet payments) to what is followed; quotes already
+    /// followed are left as they are. Called at startup and by the checkout before it shows a deposit, so an invoice dropped
+    /// from memory never gets a second address while its first may still be paid. Throws, adding none, when a saved quote
+    /// cannot be read; until it can, no new quote is made for the invoice.
+    /// </summary>
+    public void RestoreInvoice(string invoiceId, string storeId, SwapSourceChain checkout, SwapToBtcPaymentMethodConfig config, IReadOnlyCollection<PersistedQuote> saved)
+    {
+        List<(PersistedQuote Saved, Quote Quote)> read;
+        try
+        {
+            read = saved.Select(q =>
+            {
+                var units = BigInteger.Parse(q.AmountUnits, CultureInfo.InvariantCulture);
+                var quote = new Quote
+                {
+                    Payment = new IntentsPayment(q.Network, ToDecimal(units, q.Decimals), units, q.Decimals, q.Address, q.Memo, q.Deadline, q.TargetSats,
+                        q.TimeEstimateSeconds, q.Status, BigInteger.Parse(q.DepositedUnits, CultureInfo.InvariantCulture), DateTimeOffset.MinValue),
+                    RefundTo = q.RefundTo
+                };
+                foreach (var tx in q.LoggedTxs)
+                    quote.LoggedTxs.Add(tx);
+                return (q, quote);
+            }).ToList();
+        }
+        catch
+        {
+            _unrestored[invoiceId] = 0;
+            throw;
+        }
+        RestoreWallet(invoiceId, storeId, checkout, config, saved);
+        foreach (var group in read.Where(r => r.Saved.Option != WalletOption).GroupBy(r => (r.Saved.Option, r.Saved.Network)))
+        {
+            if (SwapSourceChain.ExchangeOptions.FirstOrDefault(o => o.Code == group.Key.Option) is not { } option ||
+                option.Networks.All(n => n.Code != group.Key.Network))
+                continue;
+            var entry = _entries.GetOrAdd(Key(invoiceId, option, group.Key.Network), _ => new Entry
+            {
+                InvoiceId = invoiceId, StoreId = storeId, PaymentMethodId = checkout.PaymentMethodId, Option = option, Network = group.Key.Network
+            });
+            lock (entry)
+            {
+                entry.Config = config;
+                entry.Touched = Now();
+                foreach (var (_, quote) in group)
+                    if (!entry.Quotes.Any(e => e.Payment.Address == quote.Payment.Address && e.Payment.Memo == quote.Payment.Memo))
+                        entry.Quotes.Add(quote);
+            }
+        }
+        _unrestored.TryRemove(invoiceId, out _);
     }
 
     /// <summary>Writes the invoice's quotes for this payment method into its prompt details.</summary>
