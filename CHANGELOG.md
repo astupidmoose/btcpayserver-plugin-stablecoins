@@ -6,6 +6,7 @@
   - Saving an invoice's deposits now keeps every deposit already saved on it, even one not in memory.
   - An invoice whose saved deposits cannot be read gets no new wallet deposit until they can.
   - A reported wallet transaction is matched against the invoice's saved deposits too.
+  - Each deposit's creation time is now saved with it, so pressing Pay again within five minutes after a restart reuses the same deposit. Deposits saved by earlier versions have no time and are not reused (a new one is made, as before).
 
 ## 0.13.5
 

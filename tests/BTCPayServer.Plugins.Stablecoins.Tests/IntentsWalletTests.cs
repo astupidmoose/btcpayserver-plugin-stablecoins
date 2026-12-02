@@ -391,4 +391,40 @@ public class IntentsWalletTests
         Assert.Equal("SUCCESS", Assert.Single(merged, q => q.Address.StartsWith("Exch")).Status);
         Assert.Equal(inMemory, IntentsDepositService.MergeQuotes(null, inMemory));
     }
+
+    [Fact]
+    public async Task PressingPayAgainAfterARestartReusesTheDepositWithinFiveMinutes()
+    {
+        var made = new DateTimeOffset(DateTimeOffset.UtcNow.Year, 1, 1, 0, 0, 0, TimeSpan.Zero).AddYears(1);
+        var (before, _, saved) = Create();
+        before.Now = () => made;
+        var first = await Deposit(before);
+        // Read back as BTCPay stores prompt details.
+        var serializer = BTCPayServer.Data.BlobSerializer.CreateSerializer().Serializer;
+        List<PersistedQuote> Stored() => JArray.FromObject(saved[^1], serializer).ToObject<List<PersistedQuote>>(serializer)!;
+        Assert.Equal(made, Assert.Single(Stored()).Created);
+
+        // Restarted, one minute later: the same deposit, no new quote.
+        var (soon, soonFake, _) = Create();
+        soon.Now = () => made.AddMinutes(1);
+        soon.RestoreInvoice("inv1", "store", Solana, Config(), Stored());
+        Assert.Equal(first.Address, (await Deposit(soon)).Address);
+        Assert.Empty(soonFake.Quotes);
+
+        // Restarted, six minutes later: a new deposit is asked for (each fake numbers its addresses from 1).
+        var (late, lateFake, _) = Create();
+        late.Now = () => made.AddMinutes(6);
+        late.RestoreInvoice("inv1", "store", Solana, Config(), Stored());
+        await Deposit(late);
+        Assert.Single(lateFake.Quotes);
+
+        // Saved before 0.13.6, with no time: treated as old, never reused.
+        var legacy = Stored();
+        legacy[0].Created = null;
+        var (old, oldFake, _) = Create();
+        old.Now = () => made.AddMinutes(1);
+        old.RestoreInvoice("inv1", "store", Solana, Config(), legacy);
+        await Deposit(old);
+        Assert.Single(oldFake.Quotes);
+    }
 }

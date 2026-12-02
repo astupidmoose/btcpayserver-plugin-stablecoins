@@ -67,6 +67,12 @@ public class PersistedQuote
     public string? RefundTo { get; set; }
     /// <summary>The token chain (code) the customer paid from (wallet payments).</summary>
     public string? PaidFrom { get; set; }
+    /// <summary>
+    /// When this server made the quote, so a wallet deposit made just before a restart is still reused for a second Pay.
+    /// Missing on quotes saved before 0.13.6: those are treated as old and never reused.
+    /// </summary>
+    [Newtonsoft.Json.JsonConverter(typeof(NBitcoin.JsonConverters.DateTimeToUnixTimeConverter))]
+    public DateTimeOffset? Created { get; set; }
 }
 
 /// <summary>
@@ -723,7 +729,8 @@ public class IntentsDepositService(OneClickClient client, InvoiceRepository invo
                 {
                     Payment = new IntentsPayment(q.Network, ToDecimal(units, q.Decimals), units, q.Decimals, q.Address, q.Memo, q.Deadline, q.TargetSats,
                         q.TimeEstimateSeconds, q.Status, BigInteger.Parse(q.DepositedUnits, CultureInfo.InvariantCulture), DateTimeOffset.MinValue),
-                    RefundTo = q.RefundTo
+                    RefundTo = q.RefundTo,
+                    Created = q.Created ?? DateTimeOffset.MinValue
                 };
                 foreach (var tx in q.LoggedTxs)
                     quote.LoggedTxs.Add(tx);
@@ -782,7 +789,8 @@ public class IntentsDepositService(OneClickClient client, InvoiceRepository invo
                     {
                         Payment = new IntentsPayment(q.Network, ToDecimal(units, q.Decimals), units, q.Decimals, q.Address, q.Memo, q.Deadline, q.TargetSats,
                             q.TimeEstimateSeconds, q.Status, BigInteger.Parse(q.DepositedUnits, CultureInfo.InvariantCulture), DateTimeOffset.MinValue),
-                        RefundTo = q.RefundTo
+                        RefundTo = q.RefundTo,
+                        Created = q.Created ?? DateTimeOffset.MinValue
                     };
                     foreach (var tx in q.LoggedTxs)
                         quote.LoggedTxs.Add(tx);
@@ -823,7 +831,8 @@ public class IntentsDepositService(OneClickClient client, InvoiceRepository invo
                         TimeEstimateSeconds = q.Payment.TimeEstimateSeconds,
                         Status = q.Payment.Status,
                         DepositedUnits = q.Payment.DepositedUnits.ToString(CultureInfo.InvariantCulture),
-                        LoggedTxs = q.LoggedTxs.ToArray()
+                        LoggedTxs = q.LoggedTxs.ToArray(),
+                        Created = q.Created == DateTimeOffset.MinValue ? null : q.Created
                     }).ToList();
             }).ToList();
             if (WriteQuotes is not null)
