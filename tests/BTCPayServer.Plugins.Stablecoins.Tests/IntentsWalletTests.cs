@@ -357,4 +357,38 @@ public class IntentsWalletTests
             Assert.True(notes.AllowQuote("1.2.3.4"));
         Assert.False(notes.AllowQuote("1.2.3.4"));
     }
+
+    [Fact]
+    public async Task NoWalletDepositWhileTheInvoicesSavedDepositsCannotBeRead()
+    {
+        var (service, fake, saved) = Create();
+        service.HoldBack("inv1");
+        await Assert.ThrowsAsync<IntentsWalletException>(() => Deposit(service));
+        Assert.Empty(fake.Quotes);
+        Assert.Empty(saved);
+    }
+
+    [Fact]
+    public void SavingNeverDropsAQuoteAlreadySavedOnTheInvoice()
+    {
+        // Saved before a restart, not picked up yet: a wallet deposit and an exchange deposit.
+        var onInvoice = new List<PersistedQuote>
+        {
+            new() { Option = IntentsDepositService.WalletOption, AssetId = "nep141:sol-usdc", Network = "sol", Address = "Dep9osit111111111111111111111111111111111111", Status = "PENDING_DEPOSIT" },
+            new() { Option = "USDC", Network = "sol", Address = "Exch1111111111111111111111111111111111111111", Status = "PROCESSING" }
+        };
+        // In memory: a new deposit, and the exchange deposit with a newer status.
+        var inMemory = new List<PersistedQuote>
+        {
+            new() { Option = IntentsDepositService.WalletOption, AssetId = "nep141:sol-usdc", Network = "sol", Address = "Dep1osit111111111111111111111111111111111111", Status = "PENDING_DEPOSIT" },
+            new() { Option = "USDC", Network = "sol", Address = "Exch1111111111111111111111111111111111111111", Status = "SUCCESS" }
+        };
+
+        var merged = IntentsDepositService.MergeQuotes(onInvoice, inMemory);
+
+        Assert.Equal(3, merged.Count);
+        Assert.Contains(merged, q => q.Address == "Dep9osit111111111111111111111111111111111111");
+        Assert.Equal("SUCCESS", Assert.Single(merged, q => q.Address.StartsWith("Exch")).Status);
+        Assert.Equal(inMemory, IntentsDepositService.MergeQuotes(null, inMemory));
+    }
 }

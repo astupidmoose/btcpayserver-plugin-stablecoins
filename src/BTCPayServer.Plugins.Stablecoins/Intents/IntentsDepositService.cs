@@ -121,7 +121,7 @@ public class IntentsDepositService(OneClickClient client, InvoiceRepository invo
         public bool Unpersisted;
         /// <summary>The invoice log line and search terms of a new quote, written once it is saved.</summary>
         public string? LogOnceSaved;
-        public string[] TermsOnceSaved = [];
+        public string?[] TermsOnceSaved = [];
     }
 
     class Entry
@@ -406,6 +406,9 @@ public class IntentsDepositService(OneClickClient client, InvoiceRepository invo
     {
         var target = TargetUnits(btcDue, config.BufferPercent);
         var (origin, btc, apiKey) = await WalletAssets(storeId, config, paidFrom, token, decimals, fromAddress);
+        // Until the invoice's saved deposits can be read, no new one is made: it could not be followed alongside them.
+        if (_unrestored.ContainsKey(invoiceId))
+            throw new IntentsWalletException("The invoice's saved deposits could not be read yet");
         var entry = WalletEntry(invoiceId, storeId, pmi, paidFrom, paidFrom.IntentsNetworkCode!, origin.AssetId, origin.Symbol);
         await entry.Creating.WaitAsync();
         try
@@ -582,7 +585,7 @@ public class IntentsDepositService(OneClickClient client, InvoiceRepository invo
         foreach (var quote in fresh)
         {
             string? log;
-            string[] terms;
+            string?[] terms;
             lock (entry)
             {
                 quote.Unpersisted = false;
@@ -832,7 +835,8 @@ public class IntentsDepositService(OneClickClient client, InvoiceRepository invo
             if (invoice?.GetPaymentPrompt(entry.PaymentMethodId) is not { Details: { } details })
                 return false;
             var parsed = details.ToObject<SwapToBtcPromptDetails>(DetailsSerializer) ?? new SwapToBtcPromptDetails();
-            parsed.IntentsQuotes = quotes;
+            // Quotes saved earlier but not in memory (not picked up yet after a restart, or forgotten) are kept, never dropped.
+            parsed.IntentsQuotes = MergeQuotes(parsed.IntentsQuotes, quotes);
             await invoiceRepository.UpdatePaymentDetails(entry.InvoiceId, entry.PaymentMethodId, Newtonsoft.Json.Linq.JObject.FromObject(parsed, DetailsSerializer));
             return true;
         }
@@ -845,6 +849,19 @@ public class IntentsDepositService(OneClickClient client, InvoiceRepository invo
         {
             gate.Release();
         }
+    }
+
+    /// <summary>
+    /// What to save on the invoice: the quotes followed in memory (<paramref name="current"/>, which have the latest status),
+    /// plus every quote already saved there that memory doesn't have. Saving never drops a saved quote.
+    /// </summary>
+    public static List<PersistedQuote> MergeQuotes(IEnumerable<PersistedQuote>? saved, List<PersistedQuote> current)
+    {
+        var merged = new List<PersistedQuote>(current);
+        foreach (var q in saved ?? [])
+            if (!current.Any(c => c.Address == q.Address && c.Memo == q.Memo))
+                merged.Add(q);
+        return merged;
     }
 
     async Task<List<OneClickToken>> Tokens(Uri baseUrl, string? apiKey)
