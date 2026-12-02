@@ -146,6 +146,18 @@ public class SwapToBtcCheckoutModelExtension(
             data["error"] = "This payment option is unavailable for this network.";
             return;
         }
+        // The invoice's saved quotes first: an invoice idle long enough to be dropped from memory (or not picked up at startup)
+        // must not get a second deposit address while its first may still be paid. Quotes already followed are left as they are.
+        try
+        {
+            if (context.Prompt.Details is { } details && handler.ParsePaymentPromptDetails(details).IntentsQuotes is { Count: > 0 } saved)
+                intents.RestoreInvoice(invoice.Id, context.Store.Id, handler.Chain, config, saved);
+        }
+        catch (Exception)
+        {
+            // Unreadable saved quotes: no new quote is made for this invoice until they can be read.
+            intents.HoldBack(invoice.Id);
+        }
         // Each token checkout has its own deposit on its own network; switching between them never drops a quote.
         var status = intents.Get(chain, config, context.Store.Id, handler.PaymentMethodId, invoice.Id, networks[0].Code, btcAddress,
             accounting.Due, invoice.ExpirationTime);
@@ -229,12 +241,17 @@ public class SwapToBtcCheckoutModelExtension(
     }
 
     /// <summary>The token chains this store accepts, in the usual order; always including this checkout's own.</summary>
-    IEnumerable<SwapSourceChain> EnabledChains(CheckoutModelContext context)
-    {
-        var excluded = context.StoreBlob.GetExcludedPaymentMethods();
-        return SwapSourceChain.PaymentMethods.Where(c => c == handler.Chain ||
-            (c.Provider == SwapProvider.Lifi && context.Store.GetPaymentMethodConfig(c.PaymentMethodId) is not null && !excluded.Match(c.PaymentMethodId)));
-    }
+    IEnumerable<SwapSourceChain> EnabledChains(CheckoutModelContext context) =>
+        SwapSourceChain.PaymentMethods.Where(c => Accepts(context.Store, context.StoreBlob, handler.Chain, c));
+
+    /// <summary>
+    /// True when a customer on <paramref name="checkout"/>'s checkout may pay from <paramref name="paidFrom"/>: that same chain,
+    /// or another token chain the store has switched on.
+    /// </summary>
+    public static bool Accepts(BTCPayServer.Data.StoreData store, BTCPayServer.Data.StoreBlob blob, SwapSourceChain checkout, SwapSourceChain paidFrom) =>
+        paidFrom == checkout ||
+        paidFrom.Provider == SwapProvider.Lifi && store.GetPaymentMethodConfig(paidFrom.PaymentMethodId) is not null &&
+        !blob.GetExcludedPaymentMethods().Match(paidFrom.PaymentMethodId);
 
     /// <summary>
     /// The store's default currency and the BTC price in it, for the panel's "about 20.62 CAD" line.

@@ -22,7 +22,7 @@ namespace BTCPayServer.Plugins.Stablecoins.Controllers;
 [Authorize(AuthenticationSchemes = AuthenticationSchemes.Cookie)]
 [Authorize(Policy = Policies.CanModifyStoreSettings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
 public class UISwapStoreController(StoreRepository storeRepository, PaymentMethodHandlerDictionary handlers, SwapSecrets secrets,
-    ILogger<UISwapStoreController> logger) : Controller
+    SecretProtector protector, ILogger<UISwapStoreController> logger) : Controller
 {
     public const string SettingsView = StablecoinsPlugin.ViewsDirectory + "/SwapSettings.cshtml";
     /// <summary>The settings themselves, kept apart from the payment methods so turning every chain off keeps them.</summary>
@@ -45,6 +45,7 @@ public class UISwapStoreController(StoreRepository storeRepository, PaymentMetho
                 ? any.Chains.Contains(c.Chain.Code, System.StringComparer.OrdinalIgnoreCase)
                 : c.Config is not null && !excluded.Match(c.Chain.PaymentMethodId)))
             .Concat(SwapSourceChain.ExchangeOptions.Select(c => (Chain: c, Enabled: any.ExchangeOptions.Contains(c.Code))));
+        var keys = SwapSecrets.Read(any, protector);
         return View(SettingsView, new SwapSettingsViewModel
         {
             HasBtcWallet = store.GetDerivationSchemeSettings(handlers, "BTC") is not null,
@@ -54,14 +55,15 @@ public class UISwapStoreController(StoreRepository storeRepository, PaymentMetho
             FeePercent = any.Fee * 100m,
             BufferPercent = any.BufferPercent,
             WalletConnectProjectId = any.WalletConnectProjectId,
-            IntentsApiKey = any.IntentsApiKey,
+            // Server-only keys are never sent back to the browser: the page only says whether one is saved.
+            HasIntentsApiKey = keys.IntentsApiKey is not null,
             RefundEvm = any.RefundEvm,
             RefundSolana = any.RefundSolana,
             RefundTron = any.RefundTron,
             IntentsSlippageBps = any.IntentsSlippageBps,
             IntentsForWallets = any.IntentsForWallets,
             PegasusPublicKey = any.PegasusPublicKey,
-            PegasusSecret = any.PegasusSecret,
+            HasPegasusSecret = keys.PegasusSecret is not null,
             RefundMonero = any.RefundMonero,
             Chains = chains.Select(c => new SwapChainViewModel
             {
@@ -81,6 +83,7 @@ public class UISwapStoreController(StoreRepository storeRepository, PaymentMetho
         var store = StoreData;
         logger.LogInformation("Saving swap settings of store {StoreId}", store.Id);
         vm.HasBtcWallet = store.GetDerivationSchemeSettings(handlers, "BTC") is not null;
+        var saved = await storeRepository.GetSettingAsync<SwapToBtcPaymentMethodConfig>(store.Id, StoreSettingName);
         var config = new SwapToBtcPaymentMethodConfig
         {
             Integrator = vm.Integrator?.Trim(),
@@ -89,16 +92,21 @@ public class UISwapStoreController(StoreRepository storeRepository, PaymentMetho
             Fee = vm.FeePercent / 100m,
             BufferPercent = vm.BufferPercent,
             WalletConnectProjectId = string.IsNullOrWhiteSpace(vm.WalletConnectProjectId) ? null : vm.WalletConnectProjectId.Trim(),
-            IntentsApiKey = Clean(vm.IntentsApiKey),
             RefundEvm = Clean(vm.RefundEvm),
             RefundSolana = Clean(vm.RefundSolana),
             RefundTron = Clean(vm.RefundTron),
             IntentsSlippageBps = vm.IntentsSlippageBps,
             IntentsForWallets = vm.IntentsForWallets,
             PegasusPublicKey = Clean(vm.PegasusPublicKey),
-            PegasusSecret = Clean(vm.PegasusSecret),
             RefundMonero = Clean(vm.RefundMonero)
         };
+        ApplyKeys(config, saved, vm, protector);
+        // If the page is shown again (not saved), it says only whether a key is already saved: a key typed now is not, so it must
+        // be entered again, and an empty field must not suggest it was kept.
+        var savedKeys = SwapSecrets.Read(saved, protector);
+        vm.IntentsApiKey = vm.PegasusSecret = null;
+        vm.HasIntentsApiKey = savedKeys.IntentsApiKey is not null;
+        vm.HasPegasusSecret = savedKeys.PegasusSecret is not null;
         foreach (var (field, message) in SwapToBtcPaymentMethodHandler.Validate(config))
             ModelState.AddModelError(field == nameof(config.Fee) ? nameof(vm.FeePercent) : field, message);
         var enabled = vm.Chains.Where(c => c.Enabled).Select(c => SwapSourceChain.Find(c.Code)).OfType<SwapSourceChain>().ToHashSet();
@@ -113,7 +121,7 @@ public class UISwapStoreController(StoreRepository storeRepository, PaymentMetho
             ModelState.AddModelError(string.Empty, "USDC and USDT from an exchange are offered on the token checkouts: turn on at least one token chain (Ethereum, Base...).");
         if (enabled.Any(c => c.Provider == SwapProvider.Pegasus))
         {
-            if (config.PegasusPublicKey is null || config.PegasusSecret is null)
+            if (config.PegasusPublicKey is null || config.ProtectedPegasusSecret is null)
                 ModelState.AddModelError(nameof(vm.PegasusPublicKey), "Add your Pegasus Swap public and secret keys to offer Monero.");
             if (config.RefundMonero is null)
                 ModelState.AddModelError(nameof(vm.RefundMonero), "Add an XMR refund address to offer Monero: Pegasus Swap returns payments it cannot swap there.");
@@ -138,8 +146,10 @@ public class UISwapStoreController(StoreRepository storeRepository, PaymentMetho
         var withoutKeys = Newtonsoft.Json.JsonConvert.DeserializeObject<SwapToBtcPaymentMethodConfig>(Newtonsoft.Json.JsonConvert.SerializeObject(config))!;
         withoutKeys.ApiKey = null;
         withoutKeys.IntentsApiKey = null;
+        withoutKeys.ProtectedIntentsApiKey = null;
         withoutKeys.PegasusPublicKey = null;
         withoutKeys.PegasusSecret = null;
+        withoutKeys.ProtectedPegasusSecret = null;
         foreach (var chain in SwapSourceChain.PaymentMethods)
         {
             var handler = handlers[chain.PaymentMethodId];
@@ -167,6 +177,26 @@ public class UISwapStoreController(StoreRepository storeRepository, PaymentMetho
     }
 
     static string? Clean(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+
+    /// <summary>
+    /// Sets the server-only keys of <paramref name="config"/>, encrypted. The fields are write-only: an empty field keeps the
+    /// saved key, a new value replaces it, and the Remove box deletes it. Plain text is never saved.
+    /// </summary>
+    public static void ApplyKeys(SwapToBtcPaymentMethodConfig config, SwapToBtcPaymentMethodConfig? saved, SwapSettingsViewModel vm, SecretProtector protector)
+    {
+        config.ProtectedIntentsApiKey = Key(vm.IntentsApiKey, vm.RemoveIntentsApiKey, saved?.ProtectedIntentsApiKey, saved?.IntentsApiKey, protector);
+        config.ProtectedPegasusSecret = Key(vm.PegasusSecret, vm.RemovePegasusSecret, saved?.ProtectedPegasusSecret, saved?.PegasusSecret, protector);
+        config.IntentsApiKey = null;
+        config.PegasusSecret = null;
+    }
+
+    static string? Key(string? entered, bool remove, string? savedProtected, string? savedPlain, SecretProtector protector) =>
+        Clean(entered) is { } key ? protector.Protect(key)
+        : remove ? null
+        // Kept as saved; a key still in plain text (saved before 0.13.5) gets encrypted now.
+        : protector.Unprotect(savedProtected) is not null ? savedProtected
+        : Clean(savedPlain) is { } legacy ? protector.Protect(legacy)
+        : null;
 
     public static bool IsEvmAddress(string value) => AddressChecks.IsEvmAddress(value);
 
@@ -211,6 +241,9 @@ public class SwapSettingsViewModel
 
     [Display(Name = "NEAR Intents API key")]
     public string? IntentsApiKey { get; set; }
+    public bool HasIntentsApiKey { get; set; }
+    [Display(Name = "Remove the saved key")]
+    public bool RemoveIntentsApiKey { get; set; }
 
     [Display(Name = "Refund address for EVM networks (Ethereum, Base, Polygon...)")]
     public string? RefundEvm { get; set; }
@@ -226,6 +259,9 @@ public class SwapSettingsViewModel
 
     [Display(Name = "Pegasus Swap secret key")]
     public string? PegasusSecret { get; set; }
+    public bool HasPegasusSecret { get; set; }
+    [Display(Name = "Remove the saved key")]
+    public bool RemovePegasusSecret { get; set; }
 
     [Display(Name = "XMR refund address")]
     public string? RefundMonero { get; set; }

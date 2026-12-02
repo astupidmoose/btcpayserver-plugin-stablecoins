@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.13.5
+
+Fixes from Baron Laszlo's code audit (December 2026).
+
+- **API keys are now saved encrypted and never sent back to the browser.** The NEAR Intents API key and the Pegasus Swap secret were saved as plain text in the database and written back into the settings page. They are now encrypted with BTCPay's data-protection key ring, like Sweep & Sell's exchange keys. The settings page only says that a key is saved: leave the field empty to keep it, enter a new one to replace it, or tick Remove to delete it. Keys saved by earlier versions are encrypted once on startup. A database restored on another server cannot decrypt them, so the keys must be entered again there. The LI.FI key and the Pegasus Swap public key aren't secret: the LI.FI key is sent to every checkout anyway. Both stay as they are.
+  - BTCPay's API now refuses a payment method config that carries the NEAR Intents key, as it already did for the Pegasus Swap keys. The checkout no longer falls back to a key found in a payment method config.
+- **NEAR Intents exchange deposits get the same safeguards as wallet and Monero payments** *(changes how payments are confirmed to the customer: which deposit address is shown)*:
+  - The deposit address from NEAR Intents must be an address of the network the customer sends on. Anything else is refused and never shown.
+  - A new deposit address is shown only after it is saved on the invoice. If saving fails, the checkout keeps saying "preparing" and saves that same quote again, never a new one, so a restart can't forget an address the customer was given.
+  - Resuming deposits at startup is retried until it succeeds (it was tried once). An invoice whose saved deposits can't be read gets no new deposit until they can.
+  - The checkout first picks up the deposits already saved on the invoice. An invoice dropped from memory (after 12 idle hours, or not picked up at startup) no longer gets a second deposit address while the first may still be paid.
+- **BTC addresses are reserved only for payment methods actually offered.** The invoice's BTC address was reserved before checking whether the method could be offered at all (dust amounts, top-up invoices, Monero outside Pegasus Swap's limits). Every such invoice used up an address of the store's wallet. The checks now come first.
+- **Refund addresses:**
+  - A Tron refund address must now match its checksum, so one mistyped character no longer passes and loses every Tron refund.
+  - A Solana address must decode to 32 bytes.
+- **Public checkout endpoints:**
+  - A wallet payment through NEAR Intents can come only from a chain the store has switched on.
+  - Customer transaction reports are taken only while the invoice is open or being paid, or up to 2 hours after it expired. Old invoice ids can no longer fill the transaction checker's queue.
+- **Smaller fixes:**
+  - Calls to NEAR Intents, LI.FI and Pegasus Swap give up after 30 seconds instead of 100, and their connections are renewed every 5 minutes, so a changed DNS address is picked up.
+  - A Pegasus Swap deposit address is saved and shown exactly as checked, without stray whitespace.
+  - The wallet panel is no longer mounted after the checkout has closed.
+
 ## 0.13.4
 
 - **Fix: a Monero payment could leave an invoice short when Pegasus Swap paid less than its order said.** The plugin asked the customer for the XMR that Pegasus Swap's fixed-rate order quoted, and trusted the BTC the order promised. When Pegasus Swap's quote was better than the market and it then paid at its real rate, the invoice ended up short, after it had already shown as paid in full.

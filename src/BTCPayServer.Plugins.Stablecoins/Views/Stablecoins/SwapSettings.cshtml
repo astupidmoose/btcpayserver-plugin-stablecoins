@@ -99,12 +99,20 @@
             <div class="form-group">
                 <label asp-for="IntentsApiKey" class="form-label"></label>
                 <div class="input-group">
-                    <input asp-for="IntentsApiKey" type="password" value="@Model.IntentsApiKey" class="form-control font-monospace" autocomplete="new-password" spellcheck="false" />
+                    <input asp-for="IntentsApiKey" type="password" class="form-control font-monospace" autocomplete="new-password" spellcheck="false"
+                           placeholder="@(Model.HasIntentsApiKey ? "Saved. Leave empty to keep it" : "")" />
                     <button type="button" class="btn btn-secondary px-3 only-for-js" title="Show or hide the key" data-toggle-password="#IntentsApiKey">
                         <vc:icon symbol="actions-show" />
                     </button>
                 </div>
-                <div class="form-text">From NEAR Intents (see the Authentication section of their <a href="https://github.com/defuse-protocol/one-click-sdk-typescript#authentication" target="_blank" rel="noreferrer noopener">1Click SDK</a>). It stays on this server.</div>
+                @if (Model.HasIntentsApiKey)
+                {
+                    <div class="form-check mt-2">
+                        <input asp-for="RemoveIntentsApiKey" type="checkbox" class="form-check-input" />
+                        <label asp-for="RemoveIntentsApiKey" class="form-check-label"></label>
+                    </div>
+                }
+                <div class="form-text">From NEAR Intents (see the Authentication section of their <a href="https://github.com/defuse-protocol/one-click-sdk-typescript#authentication" target="_blank" rel="noreferrer noopener">1Click SDK</a>). It stays on this server, saved encrypted, and is never shown again.</div>
             </div>
             <div class="form-group">
                 <label asp-for="RefundEvm" class="form-label"></label>
@@ -168,12 +176,20 @@
             <div class="form-group">
                 <label asp-for="PegasusSecret" class="form-label"></label>
                 <div class="input-group">
-                    <input asp-for="PegasusSecret" type="password" value="@Model.PegasusSecret" class="form-control font-monospace" autocomplete="new-password" spellcheck="false" />
+                    <input asp-for="PegasusSecret" type="password" class="form-control font-monospace" autocomplete="new-password" spellcheck="false"
+                           placeholder="@(Model.HasPegasusSecret ? "Saved. Leave empty to keep it" : "")" />
                     <button type="button" class="btn btn-secondary px-3 only-for-js" title="Show or hide the key" data-toggle-password="#PegasusSecret">
                         <vc:icon symbol="actions-show" />
                     </button>
                 </div>
-                <div class="form-text">Your partner API keys from Pegasus Swap. They stay on this server.</div>
+                @if (Model.HasPegasusSecret)
+                {
+                    <div class="form-check mt-2">
+                        <input asp-for="RemovePegasusSecret" type="checkbox" class="form-check-input" />
+                        <label asp-for="RemovePegasusSecret" class="form-check-label"></label>
+                    </div>
+                }
+                <div class="form-text">Your partner API keys from Pegasus Swap. They stay on this server; the secret key is saved encrypted and never shown again.</div>
             </div>
             <div class="form-group">
                 <label asp-for="RefundMonero" class="form-label"></label>

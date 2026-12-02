@@ -1361,4 +1361,13 @@ public class PegasusTests
         Assert.Equal("pay", tx.PayoutTxId);
         Assert.Equal("dep", tx.DepositTxId);
     }
+
+    [Fact]
+    public async Task ShowsAndSavesTheDepositAddressWithoutStrayWhitespace()
+    {
+        var (service, _) = Create(new FakePegasus { BadDepositAddress = " " + FakePegasus.DepositAddress(1) + "\n" });
+        var status = await Ready(service, Config(), 0.01m);
+        Assert.Equal(PegasusState.Ready, status.State);
+        Assert.Equal(FakePegasus.DepositAddress(1), status.Payment!.Address);
+    }
 }
