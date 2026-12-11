@@ -1,14 +1,17 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using BTCPayServer.Client.Models;
 using BTCPayServer.Data;
+using BTCPayServer.Events;
 using BTCPayServer.Logging;
 using BTCPayServer.Payments;
 using BTCPayServer.Services.Invoices;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using NBitcoin;
 using NBXplorer;
@@ -90,6 +93,7 @@ public class MissedPaymentFinder(
     BTCPayNetworkProvider networkProvider,
     ExplorerClientProvider explorerClientProvider,
     SwapToBtcListener listener,
+    MissedPaymentSettler settler,
     ILogger<MissedPaymentFinder> logger)
 {
     /// <summary>How long to wait for BTCPay to count newly recorded or updated BTC on an expired invoice before settling it.</summary>
@@ -187,7 +191,12 @@ public class MissedPaymentFinder(
             .Select(p => new CountedPayment(p.Id, p.PaymentMethodId, SwapSourceChain.Find(p.PaymentMethodId) is not null, p.Value, p.Status))
             .ToList();
         var check = MissedPayments.CheckPayments(counted, walletCoins, required);
-        var stale = MissedPayments.AnyStale(counted, walletCoins, required);
+        // Every recorded swap payment, the ones that stopped counting included: a replaced-looking payment can confirm later.
+        var recordedSwap = invoice.GetPayments(false)
+            .Where(p => SwapSourceChain.Find(p.PaymentMethodId) is not null)
+            .Select(p => new CountedPayment(p.Id, p.PaymentMethodId, true, p.Value, p.Status))
+            .ToList();
+        var stale = MissedPayments.AnyStale(recordedSwap, walletCoins, required);
         var step = MissedPayments.NextStep(
             unrecorded.Any(u => u.Item2.Confirmations >= required),
             unrecorded.Any(u => u.Item2.Confirmations < required),
@@ -253,8 +262,10 @@ public class MissedPaymentFinder(
             var check = await Inspect(current, new Dictionary<string, WalletCoin[]>(), cancellationToken);
             if (check is { Step: MissedStep.Settle })
             {
+                // Marked only if the invoice and its payments are still exactly what was just checked, in one locked
+                // transaction: otherwise nothing is written and no settled event goes to the shop.
                 var before = MissedPayments.Fingerprint(current.GetPayments(false));
-                if (await invoiceRepository.MarkInvoiceStatus(invoiceId, InvoiceStatus.Settled))
+                if (await settler.SettleIfUnchanged(invoiceId, before, cancellationToken))
                 {
                     await Task.Delay(SettleCheckDelay, cancellationToken);
                     current = await invoiceRepository.GetInvoice(invoiceId, true);
@@ -266,14 +277,19 @@ public class MissedPaymentFinder(
                             break;
                         case SettleOutcome.PaymentsChanged:
                             settled = true;
-                            outcome = " Its payments changed while it was being settled: check them.";
-                            notes.Add(("Marked settled from the missed payments page, but the invoice's payments changed at the same time: check them.", InvoiceEventData.EventSeverity.Warning));
+                            outcome = " Its payments changed just after it was settled: check them.";
+                            notes.Add(("Marked settled from the missed payments page; the invoice's payments changed just after: check them.", InvoiceEventData.EventSeverity.Warning));
                             break;
                         case SettleOutcome.Overwritten:
-                            outcome = " BTCPay updated it while it was being settled, so it is not settled. Try again in a minute.";
-                            notes.Add(("The missed payments page marked the invoice settled, but BTCPay updated it at the same time, so it is not settled.", InvoiceEventData.EventSeverity.Warning));
+                            outcome = " BTCPay updated it just after it was settled, so it is no longer settled. Check it.";
+                            notes.Add(("The missed payments page marked the invoice settled, but BTCPay changed its status just after: check it.", InvoiceEventData.EventSeverity.Warning));
                             break;
                     }
+                }
+                else
+                {
+                    current = await invoiceRepository.GetInvoice(invoiceId, true) ?? current;
+                    outcome = " Its payments or status changed while it was being settled, so it was not settled. Try again in a minute.";
                 }
             }
         }
@@ -345,7 +361,10 @@ public static class MissedPayments
         return confirming ? PaymentsCheck.Confirming : PaymentsCheck.Confirmed;
     }
 
-    /// <summary>A counted swap payment the node confirms enough while its saved state still says it is confirming.</summary>
+    /// <summary>
+    /// A recorded swap payment the node confirms enough while its saved state is behind: still confirming, or no longer
+    /// counted (it looked replaced, then confirmed). Pass every recorded swap payment, not only the counted ones.
+    /// </summary>
     public static bool AnyStale(IEnumerable<CountedPayment> counted, IReadOnlyDictionary<(PaymentMethodId, string), WalletCoin> wallet, int required) =>
         counted.Any(p => p.Swap && p.Status != PaymentStatus.Settled &&
                          wallet.TryGetValue((p.PaymentMethodId, p.Id), out var coin) && coin.Amount == p.Value && coin.Confirmations >= required);
@@ -379,7 +398,15 @@ public static class MissedPayments
 
     /// <summary>The invoice's payments as one string, to see whether they changed: method, id, status and amount of each.</summary>
     public static string Fingerprint(IEnumerable<PaymentEntity> payments) =>
-        string.Join(";", payments.Select(p => $"{p.PaymentMethodId}|{p.Id}|{p.Status}|{p.Value}").Order(StringComparer.Ordinal));
+        string.Join(";", payments.Select(p => $"{p.PaymentMethodId}|{p.Id}|{p.Status}|{p.Value.ToString("G29", CultureInfo.InvariantCulture)}").Order(StringComparer.Ordinal));
+
+    /// <summary>
+    /// Whether an invoice read inside the settling transaction may still be marked settled: still expired and paid late,
+    /// covered by its current totals, and with exactly the payments that were checked against the node.
+    /// </summary>
+    public static bool StillSettleable(InvoiceState state, bool underPaid, string paymentsNow, string paymentsChecked) =>
+        state is { Status: InvoiceStatus.Expired, ExceptionStatus: InvoiceExceptionStatus.PaidLate } && !underPaid &&
+        paymentsNow == paymentsChecked;
 
     /// <summary>What the invoice read back after it was marked settled says about the mark.</summary>
     public static SettleOutcome AfterSettle(InvoiceState after, string paymentsBefore, string paymentsAfter) =>
@@ -433,4 +460,70 @@ public static class MissedPayments
             (> 0, false) => $"Invoice {invoiceId}: recorded {recorded} BTC payment(s). It is now {state}.",
             _ => $"Invoice {invoiceId} is {state}."
         };
+}
+
+/// <summary>
+/// Marks an invoice settled only if it is unchanged since it was checked, as BTCPay's own "Mark settled" does but with
+/// that condition inside the same transaction. On PostgreSQL the invoice row and its payment rows are locked first
+/// (<c>FOR UPDATE</c>): a payment update waits for the transaction, and a new payment, whose foreign key needs a share lock
+/// on the invoice row, waits too. The settled event is published only after the write commits.
+/// </summary>
+public class MissedPaymentSettler(ApplicationDbContextFactory dbContextFactory, InvoiceRepository invoiceRepository, EventAggregator eventAggregator)
+{
+    public async Task<bool> SettleIfUnchanged(string invoiceId, string paymentsChecked, CancellationToken cancellationToken)
+    {
+        // BTCPay's database retries on connection failures, which needs the whole transaction inside its execution
+        // strategy (as BTCPay's own locked writes do): a transaction opened outside it is refused.
+        await using var strategyContext = dbContextFactory.CreateContext();
+        var settled = await strategyContext.Database.CreateExecutionStrategy()
+            .ExecuteAsync(() => TrySettle(invoiceId, paymentsChecked, cancellationToken));
+        if (settled is null)
+            return false;
+        // Only after the write committed: this is what tells the shop the order is paid.
+        eventAggregator.Publish(settled);
+        return true;
+    }
+
+    /// <summary>The settled event to send if the invoice was marked settled, or null if nothing was written.</summary>
+    async Task<InvoiceEvent?> TrySettle(string invoiceId, string paymentsChecked, CancellationToken cancellationToken)
+    {
+        await using var context = dbContextFactory.CreateContext();
+        var relational = context.Database.IsRelational(); // false only for the tests' in-memory database
+        await using var transaction = relational ? await context.Database.BeginTransactionAsync(cancellationToken) : null;
+        if (relational)
+        {
+            await context.Database.ExecuteSqlInterpolatedAsync($"SELECT 1 FROM \"Invoices\" WHERE \"Id\" = {invoiceId} FOR UPDATE", cancellationToken);
+            await context.Database.ExecuteSqlInterpolatedAsync($"SELECT 1 FROM \"Payments\" WHERE \"InvoiceDataId\" = {invoiceId} FOR UPDATE", cancellationToken);
+        }
+        var row = await context.Invoices.Include(i => i.Payments).FirstOrDefaultAsync(i => i.Id == invoiceId, cancellationToken);
+        if (row is null)
+            return null;
+        var invoice = invoiceRepository.ToEntity(row);
+        var state = invoice.GetInvoiceState();
+        if (!MissedPayments.StillSettleable(state, invoice.IsUnderPaid, MissedPayments.Fingerprint(invoice.GetPayments(false)), paymentsChecked))
+            return null;
+        row.Status = InvoiceStatus.Settled.ToString();
+        row.ExceptionStatus = InvoiceExceptionStatus.Marked.ToString();
+        try
+        {
+            await context.SaveChangesAsync(cancellationToken);
+            if (transaction is not null)
+                await transaction.CommitAsync(cancellationToken);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            return null; // Changed by someone else at the same moment: nothing written.
+        }
+        return WithPreviousStatus(new InvoiceEvent(invoiceRepository.ToEntity(row), InvoiceEvent.MarkedCompleted), state.Status);
+    }
+
+    /// <summary>
+    /// Sets the status before settling, as BTCPay's own "Mark settled" does from 2.5.0 (it puts back the stock an expired
+    /// order held). BTCPay 2.4.5's event has no such field, so it is set only where it exists.
+    /// </summary>
+    internal static InvoiceEvent WithPreviousStatus(InvoiceEvent invoiceEvent, InvoiceStatus previous)
+    {
+        typeof(InvoiceEvent).GetProperty("PreviousStatus")?.SetValue(invoiceEvent, previous);
+        return invoiceEvent;
+    }
 }

@@ -34,7 +34,7 @@ public class MissedPaymentsInspectTests
         var btc = new BTCPayNetwork { CryptoCode = "BTC", NBXplorerNetwork = nbx.GetFromCryptoCode("BTC") };
         var networks = new BTCPayNetworkProvider([btc], nbx, new Logs { Configuration = NullLogger.Instance });
         _handler = new SwapToBtcPaymentMethodHandler(SwapSourceChain.Find("BASE")!, networks, null!, null!, null!, null!);
-        _finder = new MissedPaymentFinder(null!, new PaymentMethodHandlerDictionary([_handler]), networks, null!, null!,
+        _finder = new MissedPaymentFinder(null!, new PaymentMethodHandlerDictionary([_handler]), networks, null!, null!, null!,
             NullLogger<MissedPaymentFinder>.Instance);
     }
 
@@ -130,6 +130,24 @@ public class MissedPaymentsInspectTests
         var found = await Inspect(invoice, Coin(Out(1), 0.003m, 4));
         Assert.True(found!.Stale);
         Assert.Equal(MissedStep.Record, found.Step);
+    }
+
+    [Fact]
+    public async Task UpdatesARecordedPaymentThatStoppedCountingButHasSinceConfirmed()
+    {
+        // Saved as replaced (not counted, so the invoice reads partly paid), but the node now has it with 3 confirmations:
+        // the existing payment is brought up to date, not recorded again.
+        var invoice = Invoice(new InvoiceState(InvoiceStatus.Expired, InvoiceExceptionStatus.PaidPartial), SpeedPolicy.MediumSpeed,
+            Payment(Out(1), 0.003m, -1, true, SpeedPolicy.MediumSpeed, PaymentStatus.Unaccounted));
+        Assert.Empty(invoice.GetPayments(true));
+        var found = await Inspect(invoice, Coin(Out(1), 0.003m, 3));
+        Assert.True(found!.Stale);
+        Assert.Empty(found.Unrecorded);
+        Assert.Equal(MissedStep.Record, found.Step);
+        // Still replaced on the node: nothing to do.
+        Assert.False((await Inspect(invoice))!.Stale);
+        // Back but unconfirmed: not yet.
+        Assert.False((await Inspect(invoice, Coin(Out(1), 0.003m, 0)))!.Stale);
     }
 
     [Fact]
