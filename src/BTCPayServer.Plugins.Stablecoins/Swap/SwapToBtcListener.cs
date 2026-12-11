@@ -117,6 +117,13 @@ public class SwapToBtcListener(
     public Task RecordMissed(InvoiceEntity invoice, SwapToBtcPaymentMethodHandler handler, OutPoint outPoint, decimal amount, string? keyPath) =>
         Record(walletProvider.GetWallet(Network), invoice, handler, outPoint, amount, true, keyPath);
 
+    /// <summary>
+    /// Brings the invoice's BTC payments of <paramref name="handler"/> up to date with the node (confirmations, replaced
+    /// transactions), for the missed payments page: BTCPay no longer does it for an expired invoice.
+    /// </summary>
+    public Task RefreshMissed(InvoiceEntity invoice, SwapToBtcPaymentMethodHandler handler) =>
+        RefreshConfirmations(walletProvider.GetWallet(Network), invoice, handler);
+
     async Task Record(BTCPayWallet wallet, InvoiceEntity invoice, SwapToBtcPaymentMethodHandler handler,
         OutPoint outPoint, decimal amount, bool rbf, string? keyPath)
     {

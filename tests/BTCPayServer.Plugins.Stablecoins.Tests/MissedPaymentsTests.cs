@@ -5,6 +5,7 @@ using System.Reflection;
 using BTCPayServer.Client;
 using BTCPayServer.Client.Models;
 using BTCPayServer.Data;
+using BTCPayServer.Payments;
 using BTCPayServer.Plugins.Stablecoins.Controllers;
 using BTCPayServer.Plugins.Stablecoins.Swap;
 using BTCPayServer.Services.Invoices;
@@ -49,45 +50,105 @@ public class MissedPaymentsTests
     public void RecordsOnlyConfirmedBtcAndAtLeastOneConfirmation(SpeedPolicy policy, int required) =>
         Assert.Equal(required, MissedPayments.ConfirmationsToRecord(policy));
 
+    static readonly PaymentMethodId SwapPmi = SwapSourceChain.Find("BASE")!.PaymentMethodId;
+    static readonly PaymentMethodId OtherSwapPmi = SwapSourceChain.Find("ETHEREUM")!.PaymentMethodId;
+    static readonly PaymentMethodId OnChain = PaymentMethodId.Parse("BTC-CHAIN");
+
+    static CountedPayment Paid(WalletCoin coin, PaymentStatus status = PaymentStatus.Settled, PaymentMethodId? pmi = null) =>
+        new(coin.OutPoint.ToString(), pmi ?? SwapPmi, (pmi ?? SwapPmi) != OnChain, coin.Amount, status);
+
+    static Dictionary<(PaymentMethodId, string), WalletCoin> Wallet(params WalletCoin[] coins) =>
+        coins.ToDictionary(c => (SwapPmi, c.OutPoint.ToString()));
+
     [Fact]
     public void ConfirmedBtcIsRecordedAndUnconfirmedBtcWaits()
     {
-        Assert.Equal(MissedStep.Record, MissedPayments.NextStep(true, true, Expired(), false, []));
-        Assert.Equal(MissedStep.Wait, MissedPayments.NextStep(false, true, Expired(), false, []));
-        Assert.Equal(MissedStep.None, MissedPayments.NextStep(false, false, Expired(), false, []));
+        Assert.Equal(MissedStep.Record, MissedPayments.NextStep(true, true, false, Expired(), false, PaymentsCheck.Unverified));
+        Assert.Equal(MissedStep.Wait, MissedPayments.NextStep(false, true, false, Expired(), false, PaymentsCheck.Unverified));
+        Assert.Equal(MissedStep.None, MissedPayments.NextStep(false, false, false, Expired(), false, PaymentsCheck.Unverified));
         // An invoice the merchant already marked settled by hand still gets its BTC, so it shows the payment.
-        Assert.Equal(MissedStep.Record, MissedPayments.NextStep(true, false, new InvoiceState(InvoiceStatus.Settled, InvoiceExceptionStatus.Marked), false, []));
+        Assert.Equal(MissedStep.Record, MissedPayments.NextStep(true, false, false, new InvoiceState(InvoiceStatus.Settled, InvoiceExceptionStatus.Marked), false, PaymentsCheck.Unverified));
+        // A recorded payment whose saved state is behind the node is brought up to date first.
+        Assert.Equal(MissedStep.Record, MissedPayments.NextStep(false, false, true, Expired(InvoiceExceptionStatus.PaidLate), false, PaymentsCheck.Confirming));
     }
 
     [Fact]
-    public void SettlesOnlyAnExpiredInvoiceThatConfirmedSwapBtcPaidInFull()
+    public void SettlesOnlyAnExpiredInvoiceThatConfirmedSwapBtcCoversNow()
     {
         var paidLate = Expired(InvoiceExceptionStatus.PaidLate);
-        Assert.True(MissedPayments.CanSettle(paidLate, true, [PaymentStatus.Settled, PaymentStatus.Settled]));
-        Assert.Equal(MissedStep.Settle, MissedPayments.NextStep(false, false, paidLate, true, [PaymentStatus.Settled]));
+        Assert.True(MissedPayments.CanSettle(paidLate, false, PaymentsCheck.Confirmed));
+        Assert.Equal(MissedStep.Settle, MissedPayments.NextStep(false, false, false, paidLate, false, PaymentsCheck.Confirmed));
 
         // Short of the amount: the merchant decides.
-        Assert.False(MissedPayments.CanSettle(Expired(InvoiceExceptionStatus.PaidPartial), true, [PaymentStatus.Settled]));
-        // A payment still confirming.
-        Assert.False(MissedPayments.CanSettle(paidLate, true, [PaymentStatus.Settled, PaymentStatus.Processing]));
-        // Paid late with plain BTC only: BTCPay's own case, not a missed swap.
-        Assert.False(MissedPayments.CanSettle(paidLate, false, [PaymentStatus.Settled]));
-        Assert.False(MissedPayments.CanSettle(paidLate, true, []));
+        Assert.False(MissedPayments.CanSettle(Expired(InvoiceExceptionStatus.PaidPartial), true, PaymentsCheck.Confirmed));
+        // Saved as paid late, but the counted payments no longer cover it (BTCPay's update is still due): not settled.
+        Assert.False(MissedPayments.CanSettle(paidLate, true, PaymentsCheck.Confirmed));
+        Assert.Equal(MissedStep.None, MissedPayments.NextStep(false, false, false, paidLate, true, PaymentsCheck.Confirmed));
+        // A payment still confirming on the node: wait.
+        Assert.False(MissedPayments.CanSettle(paidLate, false, PaymentsCheck.Confirming));
+        Assert.Equal(MissedStep.Wait, MissedPayments.NextStep(false, false, false, paidLate, false, PaymentsCheck.Confirming));
+        // Payments the page cannot check against the wallet.
+        Assert.False(MissedPayments.CanSettle(paidLate, false, PaymentsCheck.Unverified));
         // Already settled, or invalid.
-        Assert.False(MissedPayments.CanSettle(new InvoiceState(InvoiceStatus.Settled, InvoiceExceptionStatus.Marked), true, [PaymentStatus.Settled]));
-        Assert.False(MissedPayments.CanSettle(new InvoiceState(InvoiceStatus.Invalid, InvoiceExceptionStatus.Marked), true, [PaymentStatus.Settled]));
+        Assert.False(MissedPayments.CanSettle(new InvoiceState(InvoiceStatus.Settled, InvoiceExceptionStatus.Marked), false, PaymentsCheck.Confirmed));
+        Assert.False(MissedPayments.CanSettle(new InvoiceState(InvoiceStatus.Invalid, InvoiceExceptionStatus.Marked), false, PaymentsCheck.Confirmed));
     }
 
     [Fact]
-    public void WaitsForBtcpayToCountThePaymentBeforeSettling()
+    public void ChecksEveryCountedPaymentAgainstTheWalletNotItsSavedState()
     {
-        // BTCPay writes "paid late" (or "paid partial") after a payment is added; settling before that could be undone by it.
-        Assert.False(MissedPayments.WatcherDone(Expired(), false));
-        Assert.False(MissedPayments.WatcherDone(Expired(InvoiceExceptionStatus.PaidPartial), false));
-        Assert.True(MissedPayments.WatcherDone(Expired(InvoiceExceptionStatus.PaidLate), false));
-        Assert.True(MissedPayments.WatcherDone(Expired(InvoiceExceptionStatus.PaidPartial), true));
-        Assert.False(MissedPayments.WatcherDone(Expired(InvoiceExceptionStatus.PaidLate), true));
-        Assert.True(MissedPayments.WatcherDone(new InvoiceState(InvoiceStatus.Settled, InvoiceExceptionStatus.Marked), false));
+        var confirmed = Coin(1, 0, "address-a", 0.002m, 3);
+        var unconfirmed = Coin(2, 0, "address-a", 0.001m, 0);
+        Assert.Equal(PaymentsCheck.Confirmed, MissedPayments.CheckPayments([Paid(confirmed)], Wallet(confirmed), 1));
+        // Saved as settled (a high-speed payment without RBF settles at 0 confirmations), but the page needs 1.
+        Assert.Equal(PaymentsCheck.Confirming, MissedPayments.CheckPayments([Paid(confirmed), Paid(unconfirmed)], Wallet(confirmed, unconfirmed), 1));
+        // Enough confirmations for 1, not for 6 (low speed).
+        Assert.Equal(PaymentsCheck.Confirming, MissedPayments.CheckPayments([Paid(confirmed)], Wallet(confirmed), 6));
+        // Saved state behind: still confirming until it is updated.
+        Assert.Equal(PaymentsCheck.Confirming, MissedPayments.CheckPayments([Paid(confirmed, PaymentStatus.Processing)], Wallet(confirmed), 1));
+        Assert.True(MissedPayments.AnyStale([Paid(confirmed, PaymentStatus.Processing)], Wallet(confirmed), 1));
+        Assert.False(MissedPayments.AnyStale([Paid(unconfirmed, PaymentStatus.Processing)], Wallet(unconfirmed), 1));
+        // Replaced: the wallet no longer has it.
+        Assert.Equal(PaymentsCheck.Unverified, MissedPayments.CheckPayments([Paid(confirmed), Paid(unconfirmed)], Wallet(confirmed), 1));
+        // Another amount than the wallet received.
+        Assert.Equal(PaymentsCheck.Unverified, MissedPayments.CheckPayments([Paid(confirmed) with { Value = 0.003m }], Wallet(confirmed), 1));
+        // The same output under another swap payment method's addresses.
+        Assert.Equal(PaymentsCheck.Unverified, MissedPayments.CheckPayments([Paid(confirmed, pmi: OtherSwapPmi)], Wallet(confirmed), 1));
+        // Not swap BTC, or nothing counted.
+        Assert.Equal(PaymentsCheck.Unverified, MissedPayments.CheckPayments([Paid(confirmed), Paid(confirmed, pmi: OnChain)], Wallet(confirmed), 1));
+        Assert.Equal(PaymentsCheck.Unverified, MissedPayments.CheckPayments([], Wallet(confirmed), 1));
+    }
+
+    [Fact]
+    public void WaitsForBtcpayToCountThePaymentsBeforeSettling()
+    {
+        // BTCPay writes "paid late" (or "paid partial") after a payment is added or changes; settling before that could be undone by it.
+        Assert.False(MissedPayments.WatcherDone(Expired(), false, true));
+        Assert.True(MissedPayments.WatcherDone(Expired(), false, false));
+        Assert.False(MissedPayments.WatcherDone(Expired(InvoiceExceptionStatus.PaidPartial), false, true));
+        Assert.True(MissedPayments.WatcherDone(Expired(InvoiceExceptionStatus.PaidLate), false, true));
+        Assert.True(MissedPayments.WatcherDone(Expired(InvoiceExceptionStatus.PaidPartial), true, true));
+        // Saved as paid late, but a payment stopped counting: BTCPay's update to paid partial is still due.
+        Assert.False(MissedPayments.WatcherDone(Expired(InvoiceExceptionStatus.PaidLate), true, true));
+        Assert.True(MissedPayments.WatcherDone(new InvoiceState(InvoiceStatus.Settled, InvoiceExceptionStatus.Marked), false, true));
+    }
+
+    [Fact]
+    public void CatchesABtcpayUpdateThatOverwritesTheSettledMark()
+    {
+        var settled = new InvoiceState(InvoiceStatus.Settled, InvoiceExceptionStatus.Marked);
+        Assert.Equal(SettleOutcome.Held, MissedPayments.AfterSettle(settled, "a", "a"));
+        // BTCPay's update had read the invoice before the mark and wrote its status after it.
+        Assert.Equal(SettleOutcome.Overwritten, MissedPayments.AfterSettle(Expired(InvoiceExceptionStatus.PaidPartial), "a", "a"));
+        Assert.Equal(SettleOutcome.Overwritten, MissedPayments.AfterSettle(Expired(InvoiceExceptionStatus.PaidLate), "a", "a"));
+        Assert.Equal(SettleOutcome.PaymentsChanged, MissedPayments.AfterSettle(settled, "a", "b"));
+
+        var payment = new PaymentEntity { Id = "tx:0", PaymentMethodId = SwapPmi, Currency = "BTC", Value = 0.001m, Status = PaymentStatus.Settled };
+        var other = new PaymentEntity { Id = "tx:1", PaymentMethodId = SwapPmi, Currency = "BTC", Value = 0.002m, Status = PaymentStatus.Settled };
+        var before = MissedPayments.Fingerprint([payment, other]);
+        Assert.Equal(before, MissedPayments.Fingerprint([other, payment]));
+        var replaced = new PaymentEntity { Id = "tx:1", PaymentMethodId = SwapPmi, Currency = "BTC", Value = 0.002m, Status = PaymentStatus.Unaccounted };
+        Assert.NotEqual(before, MissedPayments.Fingerprint([payment, replaced]));
     }
 
     [Fact]

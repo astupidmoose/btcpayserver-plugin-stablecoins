@@ -7,6 +7,7 @@
     Layout = "_Layout";
     var storeId = Context.GetRouteValue("storeId");
     var since = Model.Since.ToString("yyyy-MM-dd");
+    var until = UIMissedPaymentsController.Format(Model.Until);
     var fixable = Model.Invoices.Count(m => m.Step is MissedStep.Record or MissedStep.Settle);
 }
 
@@ -32,10 +33,14 @@
             </div>
             <button type="submit" class="btn btn-secondary">Search</button>
         </form>
+        @if (Model.Until is { } upTo)
+        {
+            <p class="text-secondary">Showing invoices created up to @upTo.ToString("yyyy-MM-dd HH:mm") UTC. <a asp-action="MissedPayments" asp-route-storeId="@storeId" asp-route-since="@since">Back to the newest</a></p>
+        }
 
         @if (Model.Invoices.Count == 0)
         {
-            <p>No missed swap payments since @since.</p>
+            <p>No missed swap payments since @since (@Model.Checked invoice(s) checked).</p>
         }
         else
         {
@@ -43,6 +48,7 @@
             {
                 <form method="post" asp-action="FixAll" asp-route-storeId="@storeId" class="mb-3">
                     <input type="hidden" name="since" value="@since" />
+                    <input type="hidden" name="until" value="@until" />
                     <button type="submit" class="btn btn-primary">Fix all @fixable</button>
                 </form>
             }
@@ -87,11 +93,12 @@
                                             <form method="post" asp-action="Fix" asp-route-storeId="@storeId">
                                                 <input type="hidden" name="invoiceId" value="@invoice.Id" />
                                                 <input type="hidden" name="since" value="@since" />
+                                                <input type="hidden" name="until" value="@until" />
                                                 <button type="submit" class="btn btn-sm btn-primary">@(m.Step == MissedStep.Settle ? "Mark settled" : "Fix")</button>
                                             </form>
                                             break;
                                         case MissedStep.Wait:
-                                            <span class="text-secondary">Waiting for @m.ConfirmationsRequired confirmation(s)</span>
+                                            <span class="text-secondary">Waiting for @m.ConfirmationsRequired confirmation(s) in the store's wallet</span>
                                             break;
                                     }
                                 </td>
@@ -101,9 +108,12 @@
                 </table>
             </div>
         }
-        @if (Model.Truncated)
+        @if (Model.ContinueBefore is { } older)
         {
-            <p class="text-secondary">Only the newest @MissedPaymentFinder.MaxInvoices invoices were checked. Pick a later date and fix those first, then search again.</p>
+            <p class="text-secondary">
+                Only the newest @Model.Checked invoices were checked.
+                <a asp-action="MissedPayments" asp-route-storeId="@storeId" asp-route-since="@since" asp-route-until="@UIMissedPaymentsController.Format(older)">Check older invoices</a>
+            </p>
         }
     </div>
 </div>

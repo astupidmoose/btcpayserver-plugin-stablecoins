@@ -23,12 +23,43 @@ public enum MissedStep
 {
     /// <summary>Nothing to do.</summary>
     None,
-    /// <summary>BTC is in the wallet but not on the invoice, and confirmed: record it (and settle the invoice if it is covered).</summary>
+    /// <summary>
+    /// BTC is in the wallet but not on the invoice and confirmed, or a recorded payment's saved state is behind the node:
+    /// record or update it (and settle the invoice if it is covered).
+    /// </summary>
     Record,
-    /// <summary>BTC is in the wallet but not on the invoice, and not confirmed enough yet: come back later.</summary>
+    /// <summary>BTC is in the wallet, on the invoice or not, without enough confirmations yet: come back later.</summary>
     Wait,
     /// <summary>The swap BTC is on the invoice, confirmed and covers it, but the invoice expired before it was counted: mark it settled.</summary>
     Settle
+}
+
+/// <summary>How the invoice's counted payments compare with the node.</summary>
+public enum PaymentsCheck
+{
+    /// <summary>Every counted payment is swap BTC that the wallet has, for the same amount, with enough confirmations.</summary>
+    Confirmed,
+    /// <summary>Every counted payment is swap BTC that the wallet has, but some need more confirmations.</summary>
+    Confirming,
+    /// <summary>
+    /// No counted payment, or one the page cannot check: another payment method, a pending Monero payment, or BTC the
+    /// wallet does not have (replaced) or has for another amount.
+    /// </summary>
+    Unverified
+}
+
+/// <summary>A payment the invoice counts, as the page checks it.</summary>
+public record CountedPayment(string Id, PaymentMethodId PaymentMethodId, bool Swap, decimal Value, PaymentStatus Status);
+
+/// <summary>What happened to an invoice the page marked settled, read back from the database just after.</summary>
+public enum SettleOutcome
+{
+    /// <summary>Still settled, with the same payments that were checked.</summary>
+    Held,
+    /// <summary>BTCPay wrote another status over it (an update it had started before the invoice was marked).</summary>
+    Overwritten,
+    /// <summary>Still settled, but its payments changed while it was being marked: the merchant should look at it.</summary>
+    PaymentsChanged
 }
 
 /// <summary>A swap invoice whose BTC reached the store's wallet but did not settle it.</summary>
@@ -36,17 +67,22 @@ public record MissedInvoice(
     InvoiceEntity Invoice,
     IReadOnlyList<(SwapToBtcPaymentMethodHandler Handler, WalletCoin Coin)> Unrecorded,
     int ConfirmationsRequired,
+    PaymentsCheck Payments,
+    bool Stale,
     MissedStep Step)
 {
     public IEnumerable<WalletCoin> Ready => Unrecorded.Where(u => u.Coin.Confirmations >= ConfirmationsRequired).Select(u => u.Coin);
 }
 
+/// <summary>One page of the search: the invoices found, how many were checked, and where to continue when not all were.</summary>
+public record MissedSearch(List<MissedInvoice> Invoices, int Checked, DateTimeOffset? ContinueBefore);
+
 /// <summary>
 /// Finds and repairs swap invoices whose BTC reached the store's wallet but that expired without counting it, as every swap
 /// invoice did while the plugin could not record BTC (BTCPay 2.5 with plugin 0.13.6 and older). BTCPay watches only new and
 /// processing invoices, so a fixed plugin does not go back to these by itself.
-/// Only confirmed BTC is recorded: an expired invoice is no longer watched, so an unconfirmed payment could be replaced
-/// afterwards without the invoice noticing.
+/// Only confirmed BTC is recorded, and an invoice is settled only when the node confirms every payment it counts: an expired
+/// invoice is no longer watched, so an unconfirmed payment could be replaced afterwards without the invoice noticing.
 /// </summary>
 public class MissedPaymentFinder(
     InvoiceRepository invoiceRepository,
@@ -56,11 +92,17 @@ public class MissedPaymentFinder(
     SwapToBtcListener listener,
     ILogger<MissedPaymentFinder> logger)
 {
-    /// <summary>How long to wait for BTCPay to count newly recorded BTC on an expired invoice before settling it.</summary>
+    /// <summary>How long to wait for BTCPay to count newly recorded or updated BTC on an expired invoice before settling it.</summary>
     public static TimeSpan WatcherWait { get; set; } = TimeSpan.FromSeconds(15);
 
-    /// <summary>The most invoices one page looks at.</summary>
-    public const int MaxInvoices = 1000;
+    /// <summary>How long after marking an invoice settled to read it back, to catch a BTCPay update that was already under way.</summary>
+    public static TimeSpan SettleCheckDelay { get; set; } = TimeSpan.FromSeconds(3);
+
+    /// <summary>The most invoices one page checks; the page then links to the older ones.</summary>
+    public const int MaxInvoices = 5000;
+
+    /// <summary>Invoices loaded from the database at a time.</summary>
+    public const int Chunk = 250;
 
     BTCPayNetwork Network => networkProvider.BTC;
 
@@ -70,21 +112,23 @@ public class MissedPaymentFinder(
             .OfType<SwapToBtcPaymentMethodHandler>();
 
     /// <summary>
-    /// The store's swap invoices created since <paramref name="since"/> that the page can repair, newest first. Truncated when
-    /// more than <see cref="MaxInvoices"/> invoices were created since then: only the newest were checked.
+    /// The store's swap invoices created between <paramref name="since"/> and <paramref name="until"/> that the page can
+    /// repair, newest first. Checks at most <see cref="MaxInvoices"/> invoices; when there are more, says where to continue.
     /// </summary>
-    public async Task<(List<MissedInvoice> Invoices, bool Truncated)> Find(string storeId, DateTimeOffset since, CancellationToken cancellationToken)
+    public async Task<MissedSearch> Find(string storeId, DateTimeOffset since, DateTimeOffset until, CancellationToken cancellationToken)
     {
-        var invoices = await invoiceRepository.GetInvoices(new InvoiceQuery
+        var (invoices, more) = await MissedPayments.Scan((skip, take) => invoiceRepository.GetInvoices(new InvoiceQuery
         {
             StoreId = [storeId],
             StartDate = since,
+            EndDate = until,
             Status = [InvoiceStatus.Expired.ToString(), InvoiceStatus.Settled.ToString()],
             IncludeAddresses = true,
             IncludeArchived = true,
             OrderByDesc = true,
-            Take = MaxInvoices
-        }, cancellationToken);
+            Skip = skip,
+            Take = take
+        }, cancellationToken), i => i.Id, Chunk, MaxInvoices);
         var history = new Dictionary<string, WalletCoin[]>();
         var found = new List<MissedInvoice>();
         foreach (var invoice in invoices)
@@ -100,17 +144,22 @@ public class MissedPaymentFinder(
                 logger.LogWarning(ex, "Could not check invoice {InvoiceId} for missed swap payments", invoice.Id);
             }
         }
-        return (found, invoices.Length >= MaxInvoices);
+        return new MissedSearch(found, invoices.Count, more ? MissedPayments.ContinueBefore(invoices.Select(i => i.InvoiceTime)) : null);
     }
 
-    /// <summary>The BTC of this invoice's swap addresses that is not on the invoice, and what to do about it. Null for other invoices.</summary>
-    async Task<MissedInvoice?> Inspect(InvoiceEntity invoice, Dictionary<string, WalletCoin[]> history, CancellationToken cancellationToken)
+    /// <summary>
+    /// The BTC of this invoice's swap addresses that is not on the invoice, how its counted payments compare with the
+    /// wallet, and what to do about it. Null for other invoices. <paramref name="history"/> caches the wallet per account.
+    /// </summary>
+    public async Task<MissedInvoice?> Inspect(InvoiceEntity invoice, Dictionary<string, WalletCoin[]> history, CancellationToken cancellationToken)
     {
         var state = invoice.GetInvoiceState();
         // Settled by BTCPay itself: nothing went wrong. Settled by hand: the BTC can still be added so the invoice shows it.
         if (state.Status == InvoiceStatus.Settled && state.ExceptionStatus != InvoiceExceptionStatus.Marked)
             return null;
         var unrecorded = new List<(SwapToBtcPaymentMethodHandler, WalletCoin)>();
+        // The wallet's BTC at each swap payment method's addresses, to check the payments the invoice already counts.
+        var walletCoins = new Dictionary<(PaymentMethodId, string), WalletCoin>();
         var isSwap = false;
         foreach (var handler in SwapHandlers)
         {
@@ -126,23 +175,30 @@ public class MissedPaymentFinder(
                 history.Add(derivation, coins);
             }
             var addresses = (invoice.Addresses ?? []).Where(a => a.PaymentMethodId == pmi).Select(a => a.Address).ToHashSet();
+            foreach (var coin in coins.Where(c => addresses.Contains(c.Destination)))
+                walletCoins.TryAdd((pmi, coin.OutPoint.ToString()), coin);
             var recorded = invoice.GetPayments(false).Where(p => p.PaymentMethodId == pmi).Select(p => p.Id).ToHashSet();
             unrecorded.AddRange(MissedPayments.Unrecorded(coins, addresses, recorded).Select(c => (handler, c)));
         }
         if (!isSwap)
             return null;
         var required = MissedPayments.ConfirmationsToRecord(invoice.SpeedPolicy);
-        var swapPayments = invoice.GetPayments(true).Where(p => SwapSourceChain.Find(p.PaymentMethodId) is not null).ToList();
+        var counted = invoice.GetPayments(true)
+            .Select(p => new CountedPayment(p.Id, p.PaymentMethodId, SwapSourceChain.Find(p.PaymentMethodId) is not null, p.Value, p.Status))
+            .ToList();
+        var check = MissedPayments.CheckPayments(counted, walletCoins, required);
+        var stale = MissedPayments.AnyStale(counted, walletCoins, required);
         var step = MissedPayments.NextStep(
             unrecorded.Any(u => u.Item2.Confirmations >= required),
             unrecorded.Any(u => u.Item2.Confirmations < required),
+            stale,
             state,
-            swapPayments.Count > 0,
-            invoice.GetPayments(true).Select(p => p.Status));
-        return new MissedInvoice(invoice, unrecorded, required, step);
+            invoice.IsUnderPaid,
+            check);
+        return new MissedInvoice(invoice, unrecorded, required, check, stale, step);
     }
 
-    /// <summary>Every output the wallet received, spent or not, with where it was paid to.</summary>
+    /// <summary>Every output the wallet received, spent or not, with where it was paid to. Replaced transactions are left out.</summary>
     async Task<WalletCoin[]> WalletCoins(string derivation, CancellationToken cancellationToken)
     {
         var strategy = Network.NBXplorerNetwork.DerivationStrategyFactory.Parse(derivation);
@@ -156,7 +212,9 @@ public class MissedPaymentFinder(
     }
 
     /// <summary>
-    /// Records the invoice's confirmed missing BTC, then marks the invoice settled if its swap BTC, all confirmed, covers it.
+    /// Records the invoice's confirmed missing BTC and brings its recorded BTC up to date with the node, waits for BTCPay to
+    /// count it, then checks the invoice again from the database and the node and marks it settled only if its swap BTC,
+    /// all confirmed, covers it. Reads it back afterwards to catch a BTCPay update that overwrote the mark.
     /// Says on the invoice what was done. Returns a sentence for the page.
     /// </summary>
     public async Task<(bool Changed, string Message)> Fix(string storeId, string invoiceId, CancellationToken cancellationToken)
@@ -170,49 +228,84 @@ public class MissedPaymentFinder(
         if (missed.Step == MissedStep.Wait)
             return (false, $"Invoice {invoiceId}: the BTC needs {missed.ConfirmationsRequired} confirmation(s) first. Try again later.");
 
-        var notes = new List<string>();
+        var notes = new List<(string Text, InvoiceEventData.EventSeverity Severity)>();
         var recorded = 0;
         foreach (var (handler, coin) in missed.Unrecorded.Where(u => u.Coin.Confirmations >= missed.ConfirmationsRequired))
         {
             await listener.RecordMissed(invoice, handler, coin.OutPoint, coin.Amount, coin.KeyPath);
             recorded++;
-            notes.Add($"Recorded {coin.Amount} BTC in {coin.OutPoint} ({coin.Confirmations} confirmations), found in the store's wallet by the missed payments page.");
+            notes.Add(($"Recorded {coin.Amount} BTC in {coin.OutPoint} ({coin.Confirmations} confirmations), found in the store's wallet by the missed payments page.", InvoiceEventData.EventSeverity.Info));
             logger.LogInformation("Recorded missed swap BTC {Outpoint} on invoice {InvoiceId}", coin.OutPoint, invoiceId);
         }
+        // The recorded payments' saved confirmations may be behind the node: BTCPay stopped updating them when the invoice expired.
+        var refreshed = await invoiceRepository.GetInvoice(invoiceId, true) ?? invoice;
+        foreach (var handler in SwapHandlers.Where(h => refreshed.GetPayments(false).Any(p => p.PaymentMethodId == h.PaymentMethodId)))
+            await listener.RefreshMissed(refreshed, handler);
 
-        invoice = recorded > 0 ? await WaitForWatcher(invoiceId, cancellationToken) : invoice;
-        var state = invoice.GetInvoiceState();
-        var swapPaid = invoice.GetPayments(true).Any(p => SwapSourceChain.Find(p.PaymentMethodId) is not null);
+        // Always wait for BTCPay to count what is on the invoice now: a recorded or updated payment starts an update, and
+        // the saved state may be behind the payments (a payment that stopped counting).
+        var (current, counted) = await WaitForWatcher(invoiceId, cancellationToken);
         var settled = false;
-        if (MissedPayments.CanSettle(state, swapPaid, invoice.GetPayments(true).Select(p => p.Status)))
+        var outcome = "";
+        if (counted)
         {
-            settled = await invoiceRepository.MarkInvoiceStatus(invoiceId, InvoiceStatus.Settled);
-            if (settled)
-                notes.Add("Marked settled from the missed payments page: the confirmed swap BTC covers the invoice.");
+            // Checked again, from the database and the node, right before marking.
+            var check = await Inspect(current, new Dictionary<string, WalletCoin[]>(), cancellationToken);
+            if (check is { Step: MissedStep.Settle })
+            {
+                var before = MissedPayments.Fingerprint(current.GetPayments(false));
+                if (await invoiceRepository.MarkInvoiceStatus(invoiceId, InvoiceStatus.Settled))
+                {
+                    await Task.Delay(SettleCheckDelay, cancellationToken);
+                    current = await invoiceRepository.GetInvoice(invoiceId, true);
+                    switch (MissedPayments.AfterSettle(current.GetInvoiceState(), before, MissedPayments.Fingerprint(current.GetPayments(false))))
+                    {
+                        case SettleOutcome.Held:
+                            settled = true;
+                            notes.Add(("Marked settled from the missed payments page: the confirmed swap BTC covers the invoice.", InvoiceEventData.EventSeverity.Info));
+                            break;
+                        case SettleOutcome.PaymentsChanged:
+                            settled = true;
+                            outcome = " Its payments changed while it was being settled: check them.";
+                            notes.Add(("Marked settled from the missed payments page, but the invoice's payments changed at the same time: check them.", InvoiceEventData.EventSeverity.Warning));
+                            break;
+                        case SettleOutcome.Overwritten:
+                            outcome = " BTCPay updated it while it was being settled, so it is not settled. Try again in a minute.";
+                            notes.Add(("The missed payments page marked the invoice settled, but BTCPay updated it at the same time, so it is not settled.", InvoiceEventData.EventSeverity.Warning));
+                            break;
+                    }
+                }
+            }
+        }
+        else
+        {
+            outcome = " BTCPay has not finished counting its payments yet, so it was not settled. Try again in a minute.";
         }
         if (notes.Count > 0)
         {
             var logs = new InvoiceLogs();
-            foreach (var note in notes)
-                logs.Write(note, InvoiceEventData.EventSeverity.Info);
+            foreach (var (text, severity) in notes)
+                logs.Write(text, severity);
             await invoiceRepository.AddInvoiceLogs(invoiceId, logs);
         }
-        var still = MissedPayments.Describe(invoice.GetInvoiceState(), invoice.IsUnderPaid);
-        return (recorded > 0 || settled, MissedPayments.FixMessage(invoiceId, recorded, settled, still));
+        var still = MissedPayments.Describe(current.GetInvoiceState(), current.IsUnderPaid);
+        return (recorded > 0 || settled, MissedPayments.FixMessage(invoiceId, recorded, settled, still) + outcome);
     }
 
     /// <summary>
-    /// BTCPay updates an expired invoice's state (paid late, paid partial) after a payment is added. Marking it settled before
-    /// that could be overwritten by that update, so this waits for it.
+    /// BTCPay updates an expired invoice's state (paid late, paid partial) after a payment is added or changes. Marking it
+    /// settled before that could be overwritten by that update, so this waits for it. Says whether it finished in time.
     /// </summary>
-    async Task<InvoiceEntity> WaitForWatcher(string invoiceId, CancellationToken cancellationToken)
+    async Task<(InvoiceEntity Invoice, bool Counted)> WaitForWatcher(string invoiceId, CancellationToken cancellationToken)
     {
         var deadline = DateTimeOffset.UtcNow + WatcherWait;
         while (true)
         {
             var invoice = await invoiceRepository.GetInvoice(invoiceId, true);
-            if (MissedPayments.WatcherDone(invoice.GetInvoiceState(), invoice.IsUnderPaid) || DateTimeOffset.UtcNow >= deadline)
-                return invoice;
+            if (MissedPayments.WatcherDone(invoice.GetInvoiceState(), invoice.IsUnderPaid, invoice.GetPayments(true).Count > 0))
+                return (invoice, true);
+            if (DateTimeOffset.UtcNow >= deadline)
+                return (invoice, false);
             await Task.Delay(TimeSpan.FromMilliseconds(300), cancellationToken);
         }
     }
@@ -228,37 +321,106 @@ public static class MissedPayments
             .ToList();
 
     /// <summary>
-    /// Confirmations needed before BTC is recorded on an expired invoice: the store's policy, and at least one, since BTCPay
-    /// no longer watches the invoice for a replaced or double-spent payment.
+    /// Confirmations needed before BTC is recorded on, or settles, an expired invoice: the store's policy, and at least one,
+    /// since BTCPay no longer watches the invoice for a replaced or double-spent payment.
     /// </summary>
     public static int ConfirmationsToRecord(SpeedPolicy speedPolicy) => Math.Max(1, SwapToBtcListener.ConfirmationRequired(speedPolicy, true));
 
-    public static MissedStep NextStep(bool anyReady, bool anyWaiting, InvoiceState state, bool swapPaid, IEnumerable<PaymentStatus> accounted) =>
-        anyReady ? MissedStep.Record
+    /// <summary>
+    /// Whether the node backs every payment the invoice counts: swap BTC that the wallet received at that payment method's
+    /// addresses, for the same amount, with <paramref name="required"/> confirmations. Saved payment states are not trusted.
+    /// </summary>
+    public static PaymentsCheck CheckPayments(IReadOnlyList<CountedPayment> counted, IReadOnlyDictionary<(PaymentMethodId, string), WalletCoin> wallet, int required)
+    {
+        if (counted.Count == 0)
+            return PaymentsCheck.Unverified;
+        var confirming = false;
+        foreach (var payment in counted)
+        {
+            if (!payment.Swap || !wallet.TryGetValue((payment.PaymentMethodId, payment.Id), out var coin) || coin.Amount != payment.Value)
+                return PaymentsCheck.Unverified;
+            if (coin.Confirmations < required || payment.Status != PaymentStatus.Settled)
+                confirming = true;
+        }
+        return confirming ? PaymentsCheck.Confirming : PaymentsCheck.Confirmed;
+    }
+
+    /// <summary>A counted swap payment the node confirms enough while its saved state still says it is confirming.</summary>
+    public static bool AnyStale(IEnumerable<CountedPayment> counted, IReadOnlyDictionary<(PaymentMethodId, string), WalletCoin> wallet, int required) =>
+        counted.Any(p => p.Swap && p.Status != PaymentStatus.Settled &&
+                         wallet.TryGetValue((p.PaymentMethodId, p.Id), out var coin) && coin.Amount == p.Value && coin.Confirmations >= required);
+
+    public static MissedStep NextStep(bool anyReady, bool anyWaiting, bool anyStale, InvoiceState state, bool underPaid, PaymentsCheck payments) =>
+        anyReady || anyStale ? MissedStep.Record
         : anyWaiting ? MissedStep.Wait
-        : CanSettle(state, swapPaid, accounted) ? MissedStep.Settle
+        : CanSettle(state, underPaid, payments) ? MissedStep.Settle
+        : PaidLateAndCovered(state, underPaid) && payments == PaymentsCheck.Confirming ? MissedStep.Wait
         : MissedStep.None;
 
     /// <summary>
-    /// An expired invoice that swap BTC paid in full (BTCPay says "paid late"), with every payment confirmed. Partly paid
-    /// invoices, and those with a payment still confirming, are left for the merchant to decide.
+    /// An expired invoice that swap BTC paid in full (BTCPay says "paid late" and the counted amount covers it now), with the
+    /// node confirming every payment it counts. Partly paid invoices, those with a payment still confirming, and those with
+    /// payments the page cannot check are left for the merchant to decide.
     /// </summary>
-    public static bool CanSettle(InvoiceState state, bool swapPaid, IEnumerable<PaymentStatus> accounted)
+    public static bool CanSettle(InvoiceState state, bool underPaid, PaymentsCheck payments) =>
+        PaidLateAndCovered(state, underPaid) && payments == PaymentsCheck.Confirmed;
+
+    static bool PaidLateAndCovered(InvoiceState state, bool underPaid) =>
+        state is { Status: InvoiceStatus.Expired, ExceptionStatus: InvoiceExceptionStatus.PaidLate } && !underPaid;
+
+    /// <summary>
+    /// Whether BTCPay's saved state agrees with the invoice's counted payments: an expired invoice with payments becomes paid
+    /// late, or paid partial if short. While it does not, an update is still due and would overwrite a settled mark.
+    /// </summary>
+    public static bool WatcherDone(InvoiceState state, bool underPaid, bool hasPayments) =>
+        state.Status != InvoiceStatus.Expired ||
+        state.ExceptionStatus == (!hasPayments ? InvoiceExceptionStatus.None
+            : underPaid ? InvoiceExceptionStatus.PaidPartial : InvoiceExceptionStatus.PaidLate);
+
+    /// <summary>The invoice's payments as one string, to see whether they changed: method, id, status and amount of each.</summary>
+    public static string Fingerprint(IEnumerable<PaymentEntity> payments) =>
+        string.Join(";", payments.Select(p => $"{p.PaymentMethodId}|{p.Id}|{p.Status}|{p.Value}").Order(StringComparer.Ordinal));
+
+    /// <summary>What the invoice read back after it was marked settled says about the mark.</summary>
+    public static SettleOutcome AfterSettle(InvoiceState after, string paymentsBefore, string paymentsAfter) =>
+        after is not { Status: InvoiceStatus.Settled, ExceptionStatus: InvoiceExceptionStatus.Marked } ? SettleOutcome.Overwritten
+        : paymentsBefore != paymentsAfter ? SettleOutcome.PaymentsChanged
+        : SettleOutcome.Held;
+
+    /// <summary>
+    /// Loads <paramref name="chunk"/> rows at a time until there are none left or <paramref name="max"/> were loaded, and says
+    /// whether rows remain. Rows seen twice (the list shifted while it was read) are kept once.
+    /// </summary>
+    public static async Task<(List<T> Rows, bool More)> Scan<T>(Func<int, int, Task<T[]>> load, Func<T, string> id, int chunk, int max)
     {
-        var statuses = accounted.ToList();
-        return state is { Status: InvoiceStatus.Expired, ExceptionStatus: InvoiceExceptionStatus.PaidLate } &&
-               swapPaid && statuses.Count > 0 && statuses.All(s => s == PaymentStatus.Settled);
+        var rows = new List<T>();
+        var seen = new HashSet<string>();
+        var skip = 0;
+        while (skip < max)
+        {
+            var take = Math.Min(chunk, max - skip);
+            var page = await load(skip, take);
+            foreach (var row in page)
+                if (seen.Add(id(row)))
+                    rows.Add(row);
+            skip += page.Length;
+            if (page.Length < take)
+                return (rows, false);
+        }
+        return (rows, (await load(skip, 1)).Length > 0);
     }
 
-    /// <summary>Whether BTCPay has counted the payments on the invoice: an expired one becomes paid late, or paid partial if short.</summary>
-    public static bool WatcherDone(InvoiceState state, bool underPaid) =>
-        state.Status != InvoiceStatus.Expired ||
-        state.ExceptionStatus == (underPaid ? InvoiceExceptionStatus.PaidPartial : InvoiceExceptionStatus.PaidLate);
+    /// <summary>
+    /// Where the next page starts when not every invoice was checked: the oldest one checked, which is checked again so that
+    /// none created at the same moment is skipped.
+    /// </summary>
+    public static DateTimeOffset? ContinueBefore(IEnumerable<DateTimeOffset> checkedCreated) =>
+        checkedCreated.Select(d => (DateTimeOffset?)d).Min();
 
     public static string Describe(InvoiceState state, bool underPaid) => state switch
     {
         { Status: InvoiceStatus.Settled } => "settled",
-        { Status: InvoiceStatus.Expired } when underPaid && state.ExceptionStatus == InvoiceExceptionStatus.PaidPartial => "expired and partly paid: check it and settle it by hand if the amount is acceptable",
+        { Status: InvoiceStatus.Expired } when underPaid => "expired and partly paid: check it and settle it by hand if the amount is acceptable",
         { Status: InvoiceStatus.Expired, ExceptionStatus: InvoiceExceptionStatus.PaidLate } => "paid late, not settled yet: a payment is still confirming, or BTCPay has not counted it yet. Try again in a minute",
         _ => $"{state.Status.ToString().ToLowerInvariant()}"
     };

@@ -30,15 +30,23 @@ public class UIMissedPaymentsController(MissedPaymentFinder finder, ILogger<UIMi
     public const int DefaultDays = 30;
 
     [HttpGet("")]
-    public async Task<IActionResult> MissedPayments(string storeId, DateTimeOffset? since, CancellationToken cancellationToken)
+    public async Task<IActionResult> MissedPayments(string storeId, DateTimeOffset? since, DateTimeOffset? until, CancellationToken cancellationToken)
     {
-        var from = Since(since, DateTimeOffset.UtcNow);
-        var (found, truncated) = await finder.Find(storeId, from, cancellationToken);
-        return View(PageView, new MissedPaymentsViewModel { Since = from, Invoices = found, Truncated = truncated });
+        var now = DateTimeOffset.UtcNow;
+        var from = Since(since, now);
+        var search = await finder.Find(storeId, from, until ?? now, cancellationToken);
+        return View(PageView, new MissedPaymentsViewModel
+        {
+            Since = from,
+            Until = until,
+            Invoices = search.Invoices,
+            Checked = search.Checked,
+            ContinueBefore = search.ContinueBefore
+        });
     }
 
     [HttpPost("fix")]
-    public async Task<IActionResult> Fix(string storeId, string invoiceId, DateTimeOffset? since, CancellationToken cancellationToken)
+    public async Task<IActionResult> Fix(string storeId, string invoiceId, DateTimeOffset? since, DateTimeOffset? until, CancellationToken cancellationToken)
     {
         logger.LogInformation("Fixing missed swap payments of invoice {InvoiceId} in store {StoreId}", invoiceId, storeId);
         var (changed, message) = await finder.Fix(storeId, invoiceId, cancellationToken);
@@ -47,14 +55,15 @@ public class UIMissedPaymentsController(MissedPaymentFinder finder, ILogger<UIMi
             Severity = changed ? StatusMessageModel.StatusSeverity.Success : StatusMessageModel.StatusSeverity.Warning,
             Message = message
         });
-        return RedirectToAction(nameof(MissedPayments), new { storeId, since = since?.ToString("yyyy-MM-dd") });
+        return RedirectToAction(nameof(MissedPayments), new { storeId, since = since?.ToString("yyyy-MM-dd"), until = Format(until) });
     }
 
     [HttpPost("fix-all")]
-    public async Task<IActionResult> FixAll(string storeId, DateTimeOffset? since, CancellationToken cancellationToken)
+    public async Task<IActionResult> FixAll(string storeId, DateTimeOffset? since, DateTimeOffset? until, CancellationToken cancellationToken)
     {
-        var from = Since(since, DateTimeOffset.UtcNow);
-        var (found, _) = await finder.Find(storeId, from, cancellationToken);
+        var now = DateTimeOffset.UtcNow;
+        var from = Since(since, now);
+        var found = (await finder.Find(storeId, from, until ?? now, cancellationToken)).Invoices;
         var messages = new List<string>();
         var changed = 0;
         foreach (var invoice in found.Where(m => m.Step is MissedStep.Record or MissedStep.Settle))
@@ -76,7 +85,7 @@ public class UIMissedPaymentsController(MissedPaymentFinder finder, ILogger<UIMi
             Severity = messages.Count == changed ? StatusMessageModel.StatusSeverity.Success : StatusMessageModel.StatusSeverity.Warning,
             Message = messages.Count == 0 ? "Nothing to fix." : $"Fixed {changed} of {messages.Count} invoices. " + string.Join(" ", messages)
         });
-        return RedirectToAction(nameof(MissedPayments), new { storeId, since = from.ToString("yyyy-MM-dd") });
+        return RedirectToAction(nameof(MissedPayments), new { storeId, since = from.ToString("yyyy-MM-dd"), until = Format(until) });
     }
 
     /// <summary>The start of the search: the date asked for, else the last <see cref="DefaultDays"/> days; never in the future.</summary>
@@ -85,11 +94,19 @@ public class UIMissedPaymentsController(MissedPaymentFinder finder, ILogger<UIMi
         var from = asked ?? now.AddDays(-DefaultDays);
         return from > now ? now.AddDays(-DefaultDays) : from;
     }
+
+    /// <summary>The end of a page of older invoices, exact to the moment (round-trip format), so no invoice is skipped.</summary>
+    public static string? Format(DateTimeOffset? until) => until?.ToUniversalTime().ToString("O");
 }
 
 public class MissedPaymentsViewModel
 {
     public DateTimeOffset Since { get; set; }
+    /// <summary>Only invoices created up to this moment (a page of older invoices); null for up to now.</summary>
+    public DateTimeOffset? Until { get; set; }
     public List<MissedInvoice> Invoices { get; set; } = new();
-    public bool Truncated { get; set; }
+    /// <summary>How many invoices were checked.</summary>
+    public int Checked { get; set; }
+    /// <summary>Set when not every invoice was checked: older ones are on the next page, up to this moment.</summary>
+    public DateTimeOffset? ContinueBefore { get; set; }
 }
