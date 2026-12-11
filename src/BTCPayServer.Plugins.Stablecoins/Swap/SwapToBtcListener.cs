@@ -110,6 +110,13 @@ public class SwapToBtcListener(
         }
     }
 
+    /// <summary>
+    /// Records BTC the missed payments page found at an invoice's address, the same way as BTC seen when it arrives.
+    /// Recording the same output twice does nothing.
+    /// </summary>
+    public Task RecordMissed(InvoiceEntity invoice, SwapToBtcPaymentMethodHandler handler, OutPoint outPoint, decimal amount, string? keyPath) =>
+        Record(walletProvider.GetWallet(Network), invoice, handler, outPoint, amount, true, keyPath);
+
     async Task Record(BTCPayWallet wallet, InvoiceEntity invoice, SwapToBtcPaymentMethodHandler handler,
         OutPoint outPoint, decimal amount, bool rbf, string? keyPath)
     {

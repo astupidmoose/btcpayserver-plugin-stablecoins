@@ -1,0 +1,109 @@
+@using BTCPayServer.Abstractions.Models
+@using BTCPayServer.Plugins.Stablecoins.Controllers
+@using BTCPayServer.Plugins.Stablecoins.Swap
+@model MissedPaymentsViewModel
+@{
+    ViewData.SetLayoutModel(new LayoutModel("STABLECOINS-SWAP", "Missed swap payments"));
+    Layout = "_Layout";
+    var storeId = Context.GetRouteValue("storeId");
+    var since = Model.Since.ToString("yyyy-MM-dd");
+    var fixable = Model.Invoices.Count(m => m.Step is MissedStep.Record or MissedStep.Settle);
+}
+
+<partial name="_StatusMessage" />
+
+<div class="sticky-header d-flex align-items-center justify-content-between">
+    <h2>@ViewData["Title"]</h2>
+    <a asp-controller="UISwapStore" asp-action="SwapSettings" asp-route-storeId="@storeId">Other Chains settings</a>
+</div>
+
+<div class="row">
+    <div class="col-xxl-constrain">
+        <p class="text-secondary">
+            Swap invoices whose BTC reached this store's wallet but that expired without counting it, as happened to every swap
+            payment on BTCPay 2.5 before plugin 0.13.7. <strong>Fix</strong> records the confirmed BTC on the invoice and, when it
+            covers the invoice, marks the invoice settled, which tells your shop the order is paid. Every change is written in the
+            invoice's log. Only BTC with enough confirmations is recorded.
+        </p>
+        <form method="get" asp-action="MissedPayments" asp-route-storeId="@storeId" class="d-flex align-items-end gap-3 mb-4">
+            <div>
+                <label for="since" class="form-label">Invoices created since</label>
+                <input id="since" name="since" type="date" value="@since" class="form-control" />
+            </div>
+            <button type="submit" class="btn btn-secondary">Search</button>
+        </form>
+
+        @if (Model.Invoices.Count == 0)
+        {
+            <p>No missed swap payments since @since.</p>
+        }
+        else
+        {
+            @if (fixable > 1)
+            {
+                <form method="post" asp-action="FixAll" asp-route-storeId="@storeId" class="mb-3">
+                    <input type="hidden" name="since" value="@since" />
+                    <button type="submit" class="btn btn-primary">Fix all @fixable</button>
+                </form>
+            }
+            <div class="table-responsive">
+                <table class="table table-hover">
+                    <thead>
+                        <tr>
+                            <th>Created</th>
+                            <th>Invoice</th>
+                            <th>Order</th>
+                            <th>Status</th>
+                            <th class="text-end">Amount</th>
+                            <th>BTC not on the invoice</th>
+                            <th></th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (var m in Model.Invoices)
+                        {
+                            var invoice = m.Invoice;
+                            var state = invoice.GetInvoiceState();
+                            <tr>
+                                <td>@invoice.InvoiceTime.ToString("yyyy-MM-dd HH:mm")</td>
+                                <td><a asp-controller="UIInvoice" asp-action="Invoice" asp-route-invoiceId="@invoice.Id">@invoice.Id</a></td>
+                                <td>@invoice.Metadata.OrderId</td>
+                                <td>@state</td>
+                                <td class="text-end">@invoice.Price @invoice.Currency</td>
+                                <td>
+                                    @foreach (var (handler, coin) in m.Unrecorded)
+                                    {
+                                        <div>
+                                            @coin.Amount BTC from @handler.Chain.Name,
+                                            @coin.Confirmations confirmation(s)@(coin.Seen > invoice.ExpirationTime ? ", arrived after the invoice expired" : "")
+                                        </div>
+                                    }
+                                </td>
+                                <td class="text-end">
+                                    @switch (m.Step)
+                                    {
+                                        case MissedStep.Record:
+                                        case MissedStep.Settle:
+                                            <form method="post" asp-action="Fix" asp-route-storeId="@storeId">
+                                                <input type="hidden" name="invoiceId" value="@invoice.Id" />
+                                                <input type="hidden" name="since" value="@since" />
+                                                <button type="submit" class="btn btn-sm btn-primary">@(m.Step == MissedStep.Settle ? "Mark settled" : "Fix")</button>
+                                            </form>
+                                            break;
+                                        case MissedStep.Wait:
+                                            <span class="text-secondary">Waiting for @m.ConfirmationsRequired confirmation(s)</span>
+                                            break;
+                                    }
+                                </td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        }
+        @if (Model.Truncated)
+        {
+            <p class="text-secondary">Only the newest @MissedPaymentFinder.MaxInvoices invoices were checked. Pick a later date and fix those first, then search again.</p>
+        }
+    </div>
+</div>

@@ -72,6 +72,7 @@ public class StablecoinsPlugin : BaseBTCPayServerPlugin
         services.AddStartupTask<KeyEncryptionMigration>();
         services.AddSingleton<SwapToBtcListener>();
         services.AddHostedService(p => p.GetRequiredService<SwapToBtcListener>());
+        services.AddSingleton<MissedPaymentFinder>();
 
         services.AddUIExtension("store-wallets-nav", $"{ViewsDirectory}/StoreNavExtension.cshtml");
         services.AddUIExtension("store-invoices-payments", $"{ViewsDirectory}/ViewSwapToBtcPaymentData.cshtml");
