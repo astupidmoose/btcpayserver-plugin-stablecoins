@@ -7,6 +7,7 @@
   - A partly paid invoice is not settled: it is left as paid partial for the merchant to decide.
   - Invoices already marked settled by hand get their BTC recorded too, so they show the payment; their status is not changed.
   - Every recorded payment and every invoice marked settled is written in the invoice log. Store owners only.
+  - Use it rather than BTCPay's own "Mark as settled" for these invoices: marking alone leaves the BTC payment off the invoice, so the invoice, its payment details and the wallet's labels don't show what was received. The invoice error log added in 0.13.7 now points to this page.
 
 ## 0.13.7
 

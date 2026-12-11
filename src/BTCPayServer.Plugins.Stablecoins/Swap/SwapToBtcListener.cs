@@ -336,7 +336,8 @@ public class SwapToBtcListener(
     public static string FailureNote(string outpoint, Exception ex) =>
         $"BTC arrived at this invoice's address ({outpoint}) but could not be recorded: {ex.GetType().Name}: {ex.Message}. " +
         "The BTC is in the store's wallet. Trying again on every new block; if this stays, check that the Cross-Chain Payments " +
-        "plugin supports this BTCPay version, and mark the invoice settled by hand once the BTC is confirmed.";
+        "plugin supports this BTCPay version. Once the BTC is confirmed, use Other Chains > Missed swap payments to record it on this " +
+        "invoice and settle it: marking the invoice settled by hand leaves the BTC payment off the invoice.";
 
     /// <summary>
     /// Asks the node to broadcast an unconfirmed (0) or conflicted (-1) transaction again: it is refused when a
