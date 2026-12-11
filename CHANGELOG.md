@@ -14,7 +14,7 @@
 ## 0.13.7
 
 - **Works on BTCPay Server 2.5.** BTCPay 2.5 changed two of its wallet's transaction lookups, which the plugin used to record the BTC a swap delivers *(changes how payments are confirmed: how the BTC is read, not which BTC counts)*. On 2.5, every LI.FI, NEAR Intents and Pegasus Swap payment failed to record: the BTC reached the store's wallet, but the invoice never counted it and expired unpaid. The plugin now reads transactions straight from NBXplorer, as BTCPay's own lookups do, and is built and tested against BTCPay 2.5.0. Checked to load on 2.4.5 and 2.5.0.
-  - Invoices that expired this way are not fixed by the update: check that their BTC arrived in the wallet, then mark them settled.
+  - Invoices that expired this way are not fixed by the update: use the Missed swap payments page from 0.13.8, not BTCPay's "Mark as settled", which leaves the BTC payment off the invoice.
   - BTC that reaches a swap invoice but cannot be recorded is now said once on the invoice (an error in its log), not only in the server log.
 
 ## 0.13.6
