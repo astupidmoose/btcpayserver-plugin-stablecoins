@@ -12,6 +12,17 @@ jobs:
   build-and-test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    services:
+      # A throwaway PostgreSQL for the settling tests (row locks, retries). Test data only; no password, not reachable
+      # outside the job.
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -23,6 +34,9 @@ jobs:
       - name: Build
         run: dotnet build src/BTCPayServer.Plugins.Stablecoins -c Release
       - name: Test
+        env:
+          STABLECOINS_TEST_POSTGRES: Host=localhost;Port=5432;Username=postgres
+          STABLECOINS_TEST_POSTGRES_REQUIRED: "1"
         run: dotnet test --project tests/BTCPayServer.Plugins.Stablecoins.Tests -c Release
       - uses: actions/setup-node@v4
         with:

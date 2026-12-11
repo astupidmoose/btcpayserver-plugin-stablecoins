@@ -15,6 +15,8 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using NBitcoin;
 using NBXplorer;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 
 namespace BTCPayServer.Plugins.Stablecoins.Swap;
 
@@ -396,9 +398,25 @@ public static class MissedPayments
         state.ExceptionStatus == (!hasPayments ? InvoiceExceptionStatus.None
             : underPaid ? InvoiceExceptionStatus.PaidPartial : InvoiceExceptionStatus.PaidLate);
 
-    /// <summary>The invoice's payments as one string, to see whether they changed: method, id, status and amount of each.</summary>
+    /// <summary>
+    /// The invoice's payments as one string, to see whether they changed: method, id, status, amount and saved details
+    /// (confirmations included) of each. A payment can keep its status while its confirmations drop: high speed BTC
+    /// without RBF stays settled at 0 confirmations.
+    /// </summary>
     public static string Fingerprint(IEnumerable<PaymentEntity> payments) =>
-        string.Join(";", payments.Select(p => $"{p.PaymentMethodId}|{p.Id}|{p.Status}|{p.Value.ToString("G29", CultureInfo.InvariantCulture)}").Order(StringComparer.Ordinal));
+        string.Join(";", payments.Select(p =>
+                $"{p.PaymentMethodId}|{p.Id}|{p.Status}|{p.Value.ToString("G29", CultureInfo.InvariantCulture)}|{Canonical(p.Details)}")
+            .Order(StringComparer.Ordinal));
+
+    /// <summary>JSON with its properties sorted, so the same details give the same text however they were read.</summary>
+    static string Canonical(JToken? token) => token is null ? "" : Sorted(token).ToString(Formatting.None);
+
+    static JToken Sorted(JToken token) => token switch
+    {
+        JObject o => new JObject(o.Properties().OrderBy(p => p.Name, StringComparer.Ordinal).Select(p => new JProperty(p.Name, Sorted(p.Value)))),
+        JArray a => new JArray(a.Select(Sorted)),
+        _ => token.DeepClone()
+    };
 
     /// <summary>
     /// Whether an invoice read inside the settling transaction may still be marked settled: still expired and paid late,
@@ -466,17 +484,34 @@ public static class MissedPayments
 /// Marks an invoice settled only if it is unchanged since it was checked, as BTCPay's own "Mark settled" does but with
 /// that condition inside the same transaction. On PostgreSQL the invoice row and its payment rows are locked first
 /// (<c>FOR UPDATE</c>): a payment update waits for the transaction, and a new payment, whose foreign key needs a share lock
-/// on the invoice row, waits too. The settled event is published only after the write commits.
+/// on the invoice row, waits too. The settled event is published only after the write commits, exactly once.
 /// </summary>
 public class MissedPaymentSettler(ApplicationDbContextFactory dbContextFactory, InvoiceRepository invoiceRepository, EventAggregator eventAggregator)
 {
+    /// <summary>One call's settling write, kept across the database's retries.</summary>
+    sealed class Attempt
+    {
+        /// <summary>PostgreSQL's number for the transaction that wrote the mark, once it is about to commit.</summary>
+        public long? TransactionId;
+        /// <summary>The event that transaction's mark sends.</summary>
+        public InvoiceEvent? Event;
+    }
+
     public async Task<bool> SettleIfUnchanged(string invoiceId, string paymentsChecked, CancellationToken cancellationToken)
     {
         // BTCPay's database retries on connection failures, which needs the whole transaction inside its execution
         // strategy (as BTCPay's own locked writes do): a transaction opened outside it is refused.
+        // A failure can also come after the commit went through. The strategy then asks whether this call's own
+        // transaction committed (by its number, not by the invoice's status, which a merchant's mark also sets) and,
+        // if so, keeps its event instead of retrying.
+        var attempt = new Attempt();
         await using var strategyContext = dbContextFactory.CreateContext();
-        var settled = await strategyContext.Database.CreateExecutionStrategy()
-            .ExecuteAsync(() => TrySettle(invoiceId, paymentsChecked, cancellationToken));
+        var settled = await strategyContext.Database.CreateExecutionStrategy().ExecuteAsync(
+            attempt,
+            (_, a, ct) => TrySettle(invoiceId, paymentsChecked, a, ct),
+            async (_, a, ct) => new Microsoft.EntityFrameworkCore.Storage.ExecutionResult<InvoiceEvent?>(
+                await Committed(a, ct), a.Event),
+            cancellationToken);
         if (settled is null)
             return false;
         // Only after the write committed: this is what tells the shop the order is paid.
@@ -485,7 +520,7 @@ public class MissedPaymentSettler(ApplicationDbContextFactory dbContextFactory, 
     }
 
     /// <summary>The settled event to send if the invoice was marked settled, or null if nothing was written.</summary>
-    async Task<InvoiceEvent?> TrySettle(string invoiceId, string paymentsChecked, CancellationToken cancellationToken)
+    async Task<InvoiceEvent?> TrySettle(string invoiceId, string paymentsChecked, Attempt attempt, CancellationToken cancellationToken)
     {
         await using var context = dbContextFactory.CreateContext();
         var relational = context.Database.IsRelational(); // false only for the tests' in-memory database
@@ -494,7 +529,12 @@ public class MissedPaymentSettler(ApplicationDbContextFactory dbContextFactory, 
         {
             await context.Database.ExecuteSqlInterpolatedAsync($"SELECT 1 FROM \"Invoices\" WHERE \"Id\" = {invoiceId} FOR UPDATE", cancellationToken);
             await context.Database.ExecuteSqlInterpolatedAsync($"SELECT 1 FROM \"Payments\" WHERE \"InvoiceDataId\" = {invoiceId} FOR UPDATE", cancellationToken);
+            // A retry: the earlier transaction has ended (it held these locks). If it committed, its mark is this call's.
+            if (attempt.TransactionId is { } earlier && await Status(context, earlier, cancellationToken) == "committed")
+                return attempt.Event;
         }
+        attempt.TransactionId = null;
+        attempt.Event = null;
         var row = await context.Invoices.Include(i => i.Payments).FirstOrDefaultAsync(i => i.Id == invoiceId, cancellationToken);
         if (row is null)
             return null;
@@ -507,15 +547,34 @@ public class MissedPaymentSettler(ApplicationDbContextFactory dbContextFactory, 
         try
         {
             await context.SaveChangesAsync(cancellationToken);
+            var settledEvent = WithPreviousStatus(new InvoiceEvent(invoiceRepository.ToEntity(row), InvoiceEvent.MarkedCompleted), state.Status);
             if (transaction is not null)
+            {
+                attempt.TransactionId = await context.Database
+                    .SqlQuery<long>($"SELECT txid_current() AS \"Value\"").SingleAsync(cancellationToken);
+                attempt.Event = settledEvent;
                 await transaction.CommitAsync(cancellationToken);
+            }
+            return settledEvent;
         }
         catch (DbUpdateConcurrencyException)
         {
             return null; // Changed by someone else at the same moment: nothing written.
         }
-        return WithPreviousStatus(new InvoiceEvent(invoiceRepository.ToEntity(row), InvoiceEvent.MarkedCompleted), state.Status);
     }
+
+    /// <summary>Whether this call's own transaction committed, asked after a failure the database may retry.</summary>
+    async Task<bool> Committed(Attempt attempt, CancellationToken cancellationToken)
+    {
+        if (attempt is not { TransactionId: { } id, Event: not null })
+            return false;
+        await using var context = dbContextFactory.CreateContext();
+        return await Status(context, id, cancellationToken) == "committed";
+    }
+
+    /// <summary>PostgreSQL's status of a transaction: committed, aborted or in progress (null if too old to know).</summary>
+    static async Task<string?> Status(ApplicationDbContext context, long transactionId, CancellationToken cancellationToken) =>
+        await context.Database.SqlQuery<string?>($"SELECT txid_status({transactionId})::text AS \"Value\"").SingleAsync(cancellationToken);
 
     /// <summary>
     /// Sets the status before settling, as BTCPay's own "Mark settled" does from 2.5.0 (it puts back the stock an expired
