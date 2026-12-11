@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.13.9
+
+- **Monero (Pegasus Swap) invoices show as Processing again as soon as Pegasus Swap has the customer's XMR**, as they did up to 0.13.4, and settle once the BTC arrives with the store's confirmations *(changes how payments are confirmed)*. Since 0.13.5 the invoice stayed "New" until the BTC itself arrived, which can be well after the customer paid.
+  - While the swap runs, a "pending payment" for the BTC the order promised is recorded on the invoice. BTCPay shows the invoice as Processing (paid, not settled) and tells the shop: for WooCommerce, the BTCPay "Processing" status must stay mapped to an order status that does not ship (the BTCPay default is "On hold").
+  - **The pending payment never settles the invoice.** BTCPay settles an invoice only when its confirmed payments cover the amount due, and the pending payment is never confirmed. The invoice settles on the real BTC once it has the store's confirmations (2 at the "low-medium" speed). If the BTC never confirms within the store's monitoring time, the invoice turns Invalid, as for any BTC payment.
+  - **A short payout leaves the invoice short, not settled.** Once the BTC Pegasus Swap says it paid out has confirmed, the pending payment stops counting; if that BTC is less than the amount due, BTCPay puts the invoice back to waiting for the rest (paid partial), and it expires as such. The same happens if the order is refunded, goes overdue or has not paid out within a day.
+  - XMR that Pegasus Swap only reports after the invoice expired gets no pending payment: a warning in the invoice log says so. When the BTC arrives the invoice shows as paid late; settle it from Other Chains → Missed swap payments once the BTC has its confirmations.
+  - If the pending payment cannot be written (a database error), the invoice is kept open as in 0.13.5 to 0.13.8, and writing it is retried every 30 seconds.
+
 ## 0.13.8
 
 - **New page to repair swap invoices that expired with their BTC already in the wallet:** Other Chains → Missed swap payments *(changes how payments are confirmed: records payments on expired invoices and marks invoices settled)*. On BTCPay 2.5 with plugin 0.13.6 or older, every swap payment reached the store's wallet but its invoice expired unpaid, and BTCPay does not go back to expired invoices. The page lists the store's expired swap invoices (last 30 days by default) whose address received BTC the invoice does not show, and invoices already paid late by swap BTC. **Fix** (or **Fix all**) records the BTC on the invoice, the same way as BTC seen on arrival, and marks the invoice settled when its swap BTC, all confirmed, covers it; BTCPay then tells the shop (for example WooCommerce) the order is paid.
