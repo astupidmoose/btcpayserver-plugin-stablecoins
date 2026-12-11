@@ -32,8 +32,8 @@ public record PegasusPayment(
     decimal? PayoutBtc = null)
 {
     /// <summary>
-    /// What a pending payment recorded by 0.13.3 or earlier stands for: the order's BTC, or what was asked for. No new
-    /// pending payment is recorded (see <see cref="PegasusSwapService"/>); this only keeps those in line until retired.
+    /// What the order's pending payment stands for while the exchange swaps: the BTC the order promised, or what was
+    /// asked for. It shows the invoice as Processing but never settles it (see <see cref="PendingPayments"/>).
     /// </summary>
     public decimal PendingBtc => ReceiveBtc is > 0m and var r ? r : TargetSats / 100_000_000m;
 
@@ -167,23 +167,33 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
         /// <summary>The invoice was no longer waiting for payment when the exchange had the XMR: nothing to keep open.</summary>
         public bool HoldDone;
         /// <summary>
-        /// The exchange has the XMR and is still swapping: the invoice is kept open (not marked paid) until the BTC
-        /// arrives. Renewed before the last renewal runs out, until the order's follow time ends.
+        /// The exchange has the customer's XMR and is swapping, and no pending payment is recorded yet: one is recorded for
+        /// the BTC the order promised, so the invoice shows as Processing (paid, not settled) as soon as the XMR is in. It
+        /// never settles the invoice: BTCPay settles only once the real BTC that arrives covers the amount due and has its
+        /// confirmations. Not for an order that already paid out (the BTC itself then shows the invoice as Processing).
+        /// </summary>
+        public bool NeedsAdd => !PendingAdded && InProgress(Payment.Status) && !Abandoned;
+        /// <summary>
+        /// The exchange has the XMR and is still swapping, but its pending payment could not be recorded (yet): the
+        /// invoice is kept open meanwhile so it does not expire. Renewed before the last renewal runs out, until the
+        /// order's follow time ends.
         /// </summary>
         public bool NeedsHold(DateTimeOffset now) =>
             Holding && HeldUntil - now < HoldRenewBefore && now - Payment.Created < FollowFor;
         /// <summary>
-        /// Still swapping within its follow time, so its hold must keep being renewed: never <see cref="Done"/>, whatever
-        /// the (legacy) retirement flags say. Its follow time ending sets <see cref="GaveUp"/>, which ends this.
+        /// Still swapping within its follow time without a pending payment, so its hold must keep being renewed: never
+        /// <see cref="Done"/>, whatever the retirement flags say. Its follow time ending sets <see cref="GaveUp"/>, and
+        /// recording the pending payment sets <see cref="PendingAdded"/>, either of which ends this.
         /// </summary>
-        bool Holding => !HoldDone && !GaveUp && InProgress(Payment.Status);
+        bool Holding => !HoldDone && !GaveUp && !PendingAdded && InProgress(Payment.Status);
         /// <summary>See <see cref="PersistedPegasusSwap.PendingChecked"/>.</summary>
         public bool PendingChecked;
         /// <summary>
-        /// Saved by an earlier version, the exchange has (or paid out) the XMR, and no pending payment is known: one may
-        /// exist from a crash before <see cref="PendingAdded"/> was saved. Looked for once, never created.
+        /// Saved by an earlier version, the exchange paid out the XMR, and no pending payment is known: one may exist from a
+        /// crash before <see cref="PendingAdded"/> was saved. Looked for once, never created. (A swapping order records
+        /// one through <see cref="NeedsAdd"/>, which finds an existing one first.)
         /// </summary>
-        public bool NeedsPendingCheck => !PendingChecked && !PendingAdded && Received(Payment.Status) && !Abandoned;
+        public bool NeedsPendingCheck => !PendingChecked && !PendingAdded && !NeedsAdd && Received(Payment.Status) && !Abandoned;
         /// <summary>
         /// The order will not pay out: a pending payment recorded for it should stop counting. Not gated on
         /// <see cref="PendingAdded"/>: the payment is written before that flag is saved, so after a crash in between it can
@@ -203,7 +213,7 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
         /// time, retired, or finished without one. An order with a pending payment is kept until its follow time ends, in
         /// case the BTC never comes or is demoted after it settled.
         /// </summary>
-        public bool Done => !Holding && !NeedsPendingCheck && !NeedsRetire && !Watched && (GaveUp || PendingRetired || Final && !PendingAdded);
+        public bool Done => !NeedsAdd && !Holding && !NeedsPendingCheck && !NeedsRetire && !Watched && (GaveUp || PendingRetired || Final && !PendingAdded);
     }
 
     class Entry
@@ -663,21 +673,23 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
     }
 
     /// <summary>
-    /// Keeps the invoice in step with the order. While the exchange has the XMR and is swapping, the invoice is kept open
-    /// (it neither expires nor counts as paid): only the BTC that arrives can pay it, so a payout smaller than the order
-    /// promised leaves the invoice short rather than paid. A pending payment recorded by 0.13.3 or earlier is still
-    /// retired if the order is refunded, goes overdue or never pays out, and kept in line with the BTC on the invoice.
+    /// Keeps the invoice in step with the order. Once the exchange has the XMR and is swapping, a pending payment for the
+    /// BTC the order promised is recorded: the invoice shows as Processing, but only the real BTC, once it has its
+    /// confirmations, settles it. The pending payment is retired once settled BTC covers the order (what the exchange
+    /// says it paid out, so a short payout leaves the invoice short rather than settled), or if the order is refunded,
+    /// goes overdue or never pays out. If it cannot be recorded, the invoice is kept open meanwhile so it does not expire.
     /// A failed write is tried again on every round of <see cref="FollowAll"/> until it is done. True when something was done.
     /// </summary>
     async Task<bool> SyncPending(Entry entry, Swap swap)
     {
         if (pendingPayments is null)
             return false;
-        bool hold, first, check, retire, watch;
+        bool add, hold, first, check, retire, watch;
         PegasusPayment payment;
         var now = Now();
         lock (entry)
         {
+            add = swap.NeedsAdd;
             hold = swap.NeedsHold(now);
             first = swap.HeldUntil == default;
             check = swap.NeedsPendingCheck;
@@ -686,6 +698,19 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
             payment = swap.Payment;
         }
         var changed = false;
+        if (add && await pendingPayments.Sync(entry.InvoiceId, entry.PaymentMethodId, payment.OrderNumber, payment.PendingBtc, payment.Created,
+                payment.PayoutBtc, first: true))
+        {
+            // Recorded (or one already there brought in line): from here it is watched, and no hold is needed.
+            lock (entry)
+            {
+                swap.PendingAdded = true;
+                swap.PendingRetired = false;
+                swap.PendingChecked = true;
+                swap.SyncedAt = now;
+            }
+            return true;
+        }
         if (check)
         {
             switch (await pendingPayments.SyncExisting(entry.InvoiceId, entry.PaymentMethodId, payment.OrderNumber, payment.PendingBtc, payment.Created,
@@ -792,7 +817,7 @@ public class PegasusSwapService(PegasusClient client, InvoiceRepository invoiceR
                     saved = true;
                 }
                 unsaved = entry.Swaps.Where(s => { lock (s.UnsavedTerms) return s.UnsavedTerms.Count > 0; }).ToArray();
-                unsynced = entry.Swaps.Where(s => !open.Contains(s) && (s.NeedsHold(now) || s.NeedsPendingCheck || s.NeedsRetire || s.Watched)).ToArray();
+                unsynced = entry.Swaps.Where(s => !open.Contains(s) && (s.NeedsAdd || s.NeedsHold(now) || s.NeedsPendingCheck || s.NeedsRetire || s.Watched)).ToArray();
                 saved |= entry.Unsaved;
             }
             foreach (var swap in unsaved)

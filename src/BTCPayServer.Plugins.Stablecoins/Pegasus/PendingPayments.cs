@@ -64,11 +64,12 @@ public interface IPendingPayments
 }
 
 /// <summary>
-/// While the exchange swaps a customer's XMR, the invoice is kept open (<see cref="Hold"/>) so it does not expire, but
-/// nothing counts as paid until the BTC itself arrives: the exchange can pay less than its order says.
-/// Up to 0.13.3, a Processing "pending payment" for the BTC the order promised was recorded instead; those already on
-/// invoices are still kept in line here (retired once the BTC settles, or if the order is refunded, goes overdue or never
-/// pays out), but no new one is recorded.
+/// While the exchange swaps a customer's XMR, a Processing "pending payment" for the BTC the order promised is recorded
+/// (<see cref="Sync"/>): the invoice shows as Processing (paid, not settled) as soon as the XMR is in. It never settles
+/// the invoice: BTCPay settles only once settled BTC covers the amount due, and the pending payment is retired as soon as
+/// the real BTC settles (or the order is refunded, goes overdue or never pays out), so a payout smaller than the order
+/// promised leaves the invoice short rather than settled. If it cannot be recorded, the invoice is kept open meanwhile
+/// (<see cref="Hold"/>) so it does not expire.
 /// </summary>
 public class PendingPayments(
     ApplicationDbContextFactory dbContextFactory,
@@ -141,9 +142,9 @@ public class PendingPayments(
                 _ = CheckAfter(invoiceId, until);
             }
             if (first)
-                await Log(invoiceId, $"Pegasus Swap order {orderNumber} has the customer's XMR. The invoice is kept open until " +
-                                     $"{until.UtcDateTime:yyyy-MM-dd HH:mm} UTC while the swap runs (longer if it is still swapping), " +
-                                     "and counts as paid only once the BTC itself arrives.");
+                await Log(invoiceId, $"Pegasus Swap order {orderNumber} has the customer's XMR, but its pending payment could not be " +
+                                     $"recorded yet. The invoice is kept open until {until.UtcDateTime:yyyy-MM-dd HH:mm} UTC meanwhile " +
+                                     "(longer if it is still swapping).");
             return HoldResult.Held;
         }
         catch (Exception ex)
@@ -198,12 +199,12 @@ public class PendingPayments(
     /// since the order was made does not cover the order (what the exchange says it paid out when it says so, so a short
     /// payout lets the customer pay the rest, otherwise <paramref name="btc"/>), and stops counting once it does. Settled
     /// BTC can still be demoted (a reorganization): the pending payment then counts again while the invoice still waits
-    /// for payment. Unconfirmed BTC never stands in for it, since it could be replaced. A pending payment is recorded or
-    /// made to count again on an invoice still waiting for payment (New, or Processing, which BTC that could still be
-    /// replaced may have caused), and on one that expired: XMR the exchange only reports after expiry (sent just before
-    /// it, or late) then shows the invoice as paid late straight away, as BTCPay does for any payment seen after expiry,
-    /// for the merchant to accept, instead of only once the BTC arrives. Never on a settled or invalid invoice. Safe to
-    /// call any number of times.
+    /// for payment. Unconfirmed BTC never stands in for it, since it could be replaced. A pending payment is recorded on
+    /// an invoice still waiting for payment (New, or Processing, which BTC that could still be replaced may have caused),
+    /// never on one that expired: XMR the exchange only reports after expiry is left for the BTC itself, which shows the
+    /// invoice as paid late, and for Other Chains, Missed swap payments, which needs the invoice free of pending payments.
+    /// One already recorded is made to count again on an expired invoice too. Never on a settled or invalid invoice. Safe
+    /// to call any number of times.
     /// </summary>
     public async Task<bool> Sync(string invoiceId, PaymentMethodId pmi, string orderNumber, decimal btc, DateTimeOffset orderCreated,
         decimal? payoutBtc, bool first)
@@ -232,6 +233,15 @@ public class PendingPayments(
             }
             if (!waiting)
                 return true;
+            if (existing is null && expired)
+            {
+                if (first)
+                    await Log(invoiceId, $"Pegasus Swap order {orderNumber} reported the customer's XMR after the invoice expired, so it is not " +
+                                         "marked as paid yet. When the BTC arrives the invoice shows as paid late: if the customer paid in time, " +
+                                         "settle it under Other Chains, Missed swap payments once the BTC has its confirmations.",
+                        InvoiceEventData.EventSeverity.Warning);
+                return true;
+            }
             if (existing is not null)
             {
                 existing.Status = PaymentStatus.Processing;
@@ -254,10 +264,9 @@ public class PendingPayments(
                 return true;
             // The event first: the invoice turns Processing even if the log write below fails.
             eventAggregator.Publish(new InvoiceEvent(await invoiceRepository.GetInvoice(invoiceId) ?? invoice, InvoiceEvent.ReceivedPayment) { Payment = payment });
-            await Log(invoiceId, $"Pegasus Swap order {orderNumber} received the customer's XMR. Recorded as a pending payment of {btc} BTC " +
-                                 "until the BTC arrives and settles; it never settles on its own." +
-                                 (expired ? " The exchange reported the XMR after the invoice expired, so the invoice shows as paid late: if the customer paid in time, mark it settled once the BTC arrives." : ""),
-                expired ? InvoiceEventData.EventSeverity.Warning : InvoiceEventData.EventSeverity.Info);
+            await Log(invoiceId, $"Pegasus Swap order {orderNumber} received the customer's XMR. Recorded as a pending payment of {btc} BTC, " +
+                                 "so the invoice shows as Processing; it never settles on its own. The invoice settles once the BTC arrives " +
+                                 "and has its confirmations.");
             return true;
         }
         catch (Exception ex)
