@@ -15,6 +15,8 @@
     <!-- Same xUnit as the pinned BTCPay tests. Referenced directly: BTCPay's whole test project (and Playwright)
          was only ever pulled in for it, and dominated the build. -->
     <PackageReference Include="xunit.v3" Version="4.0.1" />
+    <!-- BTCPay's real invoice repository over an in-memory database, for the missed payments page's settling write. -->
+    <PackageReference Include="Microsoft.EntityFrameworkCore.InMemory" Version="10.0.16" />
   </ItemGroup>
 
   <ItemGroup>

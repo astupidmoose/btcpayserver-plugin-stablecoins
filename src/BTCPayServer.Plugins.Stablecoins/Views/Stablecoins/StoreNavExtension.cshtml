@@ -8,7 +8,8 @@
     var storeId = ScopeProvider.GetCurrentStoreId();
     ViewContext.RouteData.Values.TryGetValue("Controller", out var controller);
     var isActive = !string.IsNullOrEmpty(storeId) && controller?.ToString() is { Length: > 0 } name &&
-                   nameof(UISwapStoreController).StartsWith(name, StringComparison.InvariantCultureIgnoreCase);
+                   (nameof(UISwapStoreController).StartsWith(name, StringComparison.InvariantCultureIgnoreCase) ||
+                    nameof(UIMissedPaymentsController).StartsWith(name, StringComparison.InvariantCultureIgnoreCase));
     // Green when at least one chain is offered, like BTCPay's own wallets.
     var store = Context.GetStoreData();
     var excluded = store?.GetStoreBlob().GetExcludedPaymentMethods();

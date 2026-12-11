@@ -1,9 +1,22 @@
 # Changelog
 
+## 0.13.8
+
+- **New page to repair swap invoices that expired with their BTC already in the wallet:** Other Chains → Missed swap payments *(changes how payments are confirmed: records payments on expired invoices and marks invoices settled)*. On BTCPay 2.5 with plugin 0.13.6 or older, every swap payment reached the store's wallet but its invoice expired unpaid, and BTCPay does not go back to expired invoices. The page lists the store's expired swap invoices (last 30 days by default) whose address received BTC the invoice does not show, and invoices already paid late by swap BTC. **Fix** (or **Fix all**) records the BTC on the invoice, the same way as BTC seen on arrival, and marks the invoice settled when its swap BTC, all confirmed, covers it; BTCPay then tells the shop (for example WooCommerce) the order is paid.
+  - Only BTC with the store's required confirmations, and at least one, is recorded: an expired invoice is no longer watched for a replaced payment. Unconfirmed BTC is listed as waiting.
+  - Before settling, the page checks every payment the invoice counts against the store's wallet on the node, not the saved payment state: each must be swap BTC the wallet received at that invoice's address, for the same amount, with the required confirmations. A payment that was replaced, or one from another payment method, leaves the invoice for the merchant. Saved confirmations that are behind the node are brought up to date first.
+  - A partly paid invoice is not settled: it is left as paid partial for the merchant to decide. The amount check uses the invoice's current totals, not only the status BTCPay saved, and the page waits for BTCPay to finish counting the payments (refusing to settle if it does not finish in time). It reads the invoice back after marking it, and says so on the page and in the invoice log if BTCPay overwrote the mark.
+  - The settled mark is written only if the invoice is still paid late, still covered, and has exactly the payments that were checked (amount, status and confirmations), in one database transaction that locks the invoice and its payments first. If anything changed in between, nothing is written and the shop is not told the order is paid: the page says to try again. BTCPay's own "Mark as settled" does not check this, and also accepts partly paid invoices. If the database connection fails just after the mark was saved, the page still reports it settled and the shop is told once; a merchant's own mark in the meantime is not taken for it.
+  - A recorded swap payment that BTCPay stopped counting (it looked replaced) but that the node now has with the required confirmations is brought up to date, not recorded twice.
+  - Every invoice since the chosen date is checked, in chunks; past 5,000 invoices the page links to the older ones.
+  - Invoices already marked settled by hand get their BTC recorded too, so they show the payment; their status is not changed.
+  - Every recorded payment and every invoice marked settled is written in the invoice log. Store owners only.
+  - Use it rather than BTCPay's own "Mark as settled" for these invoices: marking alone leaves the BTC payment off the invoice, so the invoice, its payment details and the wallet's labels don't show what was received. The invoice error log added in 0.13.7 now points to this page.
+
 ## 0.13.7
 
 - **Works on BTCPay Server 2.5.** BTCPay 2.5 changed two of its wallet's transaction lookups, which the plugin used to record the BTC a swap delivers *(changes how payments are confirmed: how the BTC is read, not which BTC counts)*. On 2.5, every LI.FI, NEAR Intents and Pegasus Swap payment failed to record: the BTC reached the store's wallet, but the invoice never counted it and expired unpaid. The plugin now reads transactions straight from NBXplorer, as BTCPay's own lookups do, and is built and tested against BTCPay 2.5.0. Checked to load on 2.4.5 and 2.5.0.
-  - Invoices that expired this way are not fixed by the update: check that their BTC arrived in the wallet, then mark them settled.
+  - Invoices that expired this way are not fixed by the update: use the Missed swap payments page from 0.13.8, not BTCPay's "Mark as settled", which leaves the BTC payment off the invoice.
   - BTC that reaches a swap invoice but cannot be recorded is now said once on the invoice (an error in its log), not only in the server log.
 
 ## 0.13.6

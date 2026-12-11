@@ -56,6 +56,7 @@ public class BtcpayCompatibilityTests
         Assert.Contains("aa-0", note);
         Assert.Contains("MissingMethodException", note);
         Assert.Contains("store's wallet", note);
-        Assert.Contains("mark the invoice settled", note);
+        // Points to the page that records the BTC, not to marking the invoice settled by hand, which leaves the payment off it.
+        Assert.Contains("Missed swap payments", note);
     }
 }
