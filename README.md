@@ -79,7 +79,7 @@ On a checkout that offers these payment methods, the customer's browser talks to
 
 ## Build, test, package
 
-Requires the .NET 10 SDK and the BTCPay submodule (pinned to v2.4.5):
+Requires the .NET 10 SDK and the BTCPay submodule (pinned to v2.5.0; the plugin also loads on 2.4.5):
 
 ```bash
 git submodule update --init --recursive

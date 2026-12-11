@@ -19,6 +19,7 @@ using BTCPayServer.Services.Wallets;
 using Microsoft.Extensions.Logging;
 using NBitcoin;
 using NBitcoin.RPC;
+using NBXplorer;
 using NBXplorer.DerivationStrategy;
 using NBXplorer.Models;
 using Newtonsoft.Json.Linq;
@@ -31,6 +32,9 @@ namespace BTCPayServer.Plugins.Stablecoins.Swap;
 /// sees every transaction to them: this listens to the events BTCPay publishes for them, and
 /// on every block also rescans the wallet's coins and refreshes confirmations, which catches
 /// anything delivered while BTCPay was down.
+/// Transactions are read from NBXplorer's client, not BTCPay's wallet: BTCPay 2.5 changed the wallet's transaction
+/// lookups (it dropped their includeOffchain argument), and a plugin built for 2.4 that called them failed on every
+/// payment, so the BTC reached the store's wallet but its invoice never saw it and expired.
 /// </summary>
 public class SwapToBtcListener(
     EventAggregator eventAggregator,
@@ -45,6 +49,7 @@ public class SwapToBtcListener(
     ILogger<SwapToBtcListener> logger) : EventHostedServiceBase(eventAggregator, logger)
 {
     BTCPayNetwork Network => networkProvider.BTC;
+    ExplorerClient Explorer => explorerClientProvider.GetExplorerClient(Network);
     PaymentMethodId BtcChain => PaymentTypes.CHAIN.GetPaymentMethodId(Network.CryptoCode);
 
     protected override void SubscribeToEvents()
@@ -91,8 +96,16 @@ public class SwapToBtcListener(
                 var invoice = await invoiceRepository.GetInvoiceFromAddress(handler.PaymentMethodId, key);
                 if (invoice is null)
                     continue;
-                await Record(wallet, invoice, handler, outPoint, output.Value.GetValue(Network),
-                    tx.TransactionData.Transaction?.RBF ?? true, output.KeyPath?.ToString());
+                try
+                {
+                    await Record(wallet, invoice, handler, outPoint, output.Value.GetValue(Network),
+                        tx.TransactionData.Transaction?.RBF ?? true, output.KeyPath?.ToString());
+                }
+                catch (Exception ex)
+                {
+                    // Tried again on every block (Sweep); said on the invoice so it is not only in the server log.
+                    await ReportFailure(invoice.Id, outPoint.ToString(), ex);
+                }
             }
         }
     }
@@ -108,7 +121,7 @@ public class SwapToBtcListener(
             await RefreshConfirmations(wallet, invoice, handler);
             return;
         }
-        var tx = await wallet.GetTransactionAsync(outPoint.Hash);
+        var tx = await Explorer.GetTransactionAsync(outPoint.Hash);
         var data = new SwapToBtcPaymentData
         {
             Outpoint = id,
@@ -205,7 +218,14 @@ public class SwapToBtcListener(
                             if (known.Contains(coin.OutPoint.ToString()) || !coin.Value.IsCompatible(Network) ||
                                 !invoice.Addresses.Contains((pmi, Network.GetTrackedDestination(coin.ScriptPubKey))))
                                 continue;
-                            await Record(wallet, invoice, handler, coin.OutPoint, coin.Value.GetValue(Network), true, coin.KeyPath?.ToString());
+                            try
+                            {
+                                await Record(wallet, invoice, handler, coin.OutPoint, coin.Value.GetValue(Network), true, coin.KeyPath?.ToString());
+                            }
+                            catch (Exception ex) when (ex is not OperationCanceledException)
+                            {
+                                await ReportFailure(invoice.Id, coin.OutPoint.ToString(), ex);
+                            }
                         }
                     }
                     await RefreshConfirmations(wallet, await invoiceRepository.GetInvoice(invoice.Id) ?? invoice, handler);
@@ -232,7 +252,7 @@ public class SwapToBtcListener(
         if (payments.Count == 0)
             return;
         var hashes = payments.Select(p => OutPoint.Parse(handler.ParsePaymentDetails(p.Details).Outpoint).Hash).Distinct().ToArray();
-        var transactions = await wallet.GetTransactions(hashes, true);
+        var transactions = await GetTransactions(hashes);
         var changed = new List<PaymentEntity>();
         foreach (var payment in payments)
         {
@@ -266,6 +286,50 @@ public class SwapToBtcListener(
             await LabelTransaction(invoice, hash);
         EventAggregator.Publish(new InvoiceNeedUpdateEvent(invoice.Id));
     }
+
+    /// <summary>The transactions NBXplorer knows among <paramref name="hashes"/>, by hash.</summary>
+    async Task<Dictionary<uint256, TransactionResult>> GetTransactions(uint256[] hashes)
+    {
+        var lookups = hashes.Distinct().Select(h => Explorer.GetTransactionAsync(h)).ToArray();
+        await Task.WhenAll(lookups);
+        return lookups.Select(t => t.Result).Where(t => t is not null).ToDictionary(t => t.Transaction.GetHash());
+    }
+
+    /// <summary>Failures already said on their invoice, so a failure repeated on every block is said once.</summary>
+    readonly ConcurrentDictionary<string, byte> _reported = new();
+
+    /// <summary>
+    /// BTC reached an invoice's address but could not be recorded. Logged on the server, and once on the invoice, where
+    /// the merchant looks: the BTC is in the store's wallet, but the invoice does not count it and may expire.
+    /// </summary>
+    async Task ReportFailure(string invoiceId, string outpoint, Exception ex)
+    {
+        logger.LogError(ex, "Could not record the BTC in {Outpoint} on invoice {InvoiceId}; trying again on the next block", outpoint, invoiceId);
+        if (!ShouldReport(_reported, invoiceId, outpoint, ex))
+            return;
+        try
+        {
+            var logs = new InvoiceLogs();
+            logs.Write(FailureNote(outpoint, ex), InvoiceEventData.EventSeverity.Error);
+            await invoiceRepository.AddInvoiceLogs(invoiceId, logs);
+        }
+        catch (Exception logFailure)
+        {
+            _reported.TryRemove(ReportKey(invoiceId, outpoint, ex), out _);
+            logger.LogDebug(logFailure, "Could not log to invoice {InvoiceId}", invoiceId);
+        }
+    }
+
+    static string ReportKey(string invoiceId, string outpoint, Exception ex) => $"{invoiceId}|{outpoint}|{ex.GetType().FullName}";
+
+    /// <summary>True the first time this failure is seen for this BTC on this invoice.</summary>
+    public static bool ShouldReport(ConcurrentDictionary<string, byte> reported, string invoiceId, string outpoint, Exception ex) =>
+        reported.TryAdd(ReportKey(invoiceId, outpoint, ex), 0);
+
+    public static string FailureNote(string outpoint, Exception ex) =>
+        $"BTC arrived at this invoice's address ({outpoint}) but could not be recorded: {ex.GetType().Name}: {ex.Message}. " +
+        "The BTC is in the store's wallet. Trying again on every new block; if this stays, check that the Cross-Chain Payments " +
+        "plugin supports this BTCPay version, and mark the invoice settled by hand once the BTC is confirmed.";
 
     /// <summary>
     /// Asks the node to broadcast an unconfirmed (0) or conflicted (-1) transaction again: it is refused when a
